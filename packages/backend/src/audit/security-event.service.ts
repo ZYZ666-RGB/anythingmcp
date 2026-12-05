@@ -44,10 +44,30 @@ export const SecurityEvents = {
   SOCIAL_IDENTITY_UNLINKED: 'SOCIAL_IDENTITY_UNLINKED',
   /**
    * A provider-verified email took over a local account whose address had
-   * never been verified: its password and sessions were dropped, because
-   * whoever set them never proved they own the mailbox.
+   * never been verified: its password, sessions, other connected sign-in
+   * providers and API keys were dropped, because whoever set them never
+   * proved they own the mailbox. Metadata: `removedIdentities` (providers),
+   * `deactivatedApiKeys` (count).
    */
   SOCIAL_ACCOUNT_RECLAIMED: 'SOCIAL_ACCOUNT_RECLAIMED',
+  /**
+   * Email and password sign-in (dashboard, authorization page, accepting an
+   * invitation with an existing account's password). Metadata: `surface`.
+   */
+  PASSWORD_LOGIN_SUCCESS: 'PASSWORD_LOGIN_SUCCESS',
+  /**
+   * An email and password that did not sign in. Metadata: `reason`
+   * (`unknown_account` | `wrong_password` | `password_login_disabled` |
+   * `paused`), `surface`, and for an address with no account `emailHash`
+   * (SHA-256 of the normalised address; never the address itself).
+   */
+  PASSWORD_LOGIN_FAILED: 'PASSWORD_LOGIN_FAILED',
+  /**
+   * Password sign-in for an address was paused after too many sign-in
+   * attempts. Metadata: `pauseMinutes`, `surface`, `emailHash` for an address
+   * with no account.
+   */
+  SIGN_IN_PAUSED: 'SIGN_IN_PAUSED',
   /** A bearer token was refused — e.g. an MCP-issued token sent to the dashboard API. */
   TOKEN_REJECTED: 'TOKEN_REJECTED',
   /** A request to /api/scim/v2 carried no valid bearer. */
@@ -92,6 +112,16 @@ export const SecurityEvents = {
    * their mode, or the member opted out / back in. One row per member.
    */
   LEARNING_CHANGED: 'LEARNING_CHANGED',
+  /** An admin started a learning project for a member on an MCP server. */
+  LEARNING_PROJECT_CREATED: 'LEARNING_PROJECT_CREATED',
+  /** The member of a learning project accepted it, declined it or stopped it. */
+  LEARNING_PROJECT_CONSENT: 'LEARNING_PROJECT_CONSENT',
+  /** A learning project was paused, resumed or ended. */
+  LEARNING_PROJECT_STATUS: 'LEARNING_PROJECT_STATUS',
+  /** A topic's confirmed lessons were published as a skill for everyone. */
+  LEARNING_PUBLISHED: 'LEARNING_PUBLISHED',
+  /** Lessons of a learning project were erased, by its member or with the project. */
+  LEARNING_ERASED: 'LEARNING_ERASED',
   /** An admin changed what a member may do with workspace memory. One row per member. */
   MEMORY_ACCESS_CHANGED: 'MEMORY_ACCESS_CHANGED',
   /** The workspace's memory default access or organization write mode changed. */
@@ -100,6 +130,8 @@ export const SecurityEvents = {
   MEMORY_ERASED: 'MEMORY_ERASED',
   /** The roles a knowledge folder (and its subtree) is limited to changed. */
   KNOWLEDGE_FOLDER_ACCESS_CHANGED: 'KNOWLEDGE_FOLDER_ACCESS_CHANGED',
+  /** An admin switched the workspace's member visibility between open and restricted. */
+  MEMBER_VISIBILITY_CHANGED: 'MEMBER_VISIBILITY_CHANGED',
 
   // ── Consent plane: which AI client was authorized, by whom ──────────────
   CONSENT_GRANTED: 'CONSENT_GRANTED',
@@ -107,9 +139,30 @@ export const SecurityEvents = {
   DCR_CLIENT_REGISTERED: 'DCR_CLIENT_REGISTERED',
   /** An AI client installed a catalog connector through the shared /mcp setup tools. */
   CONNECTOR_INSTALLED_VIA_MCP: 'CONNECTOR_INSTALLED_VIA_MCP',
+  /** Cloud: the support desk installed a connector from a credential the user posted in the support chat. */
+  CONNECTOR_INSTALLED_VIA_SUPPORT_CHAT: 'CONNECTOR_INSTALLED_VIA_SUPPORT_CHAT',
+
+  // ── Per-user connector sign-in (credentialScope USER) ───────────────────
+  // Metadata: `connectorId`, `mode` ('oauth' | 'variables'), `via`
+  // ('dashboard' | 'connect_page' | 'api'), and for variables their names.
+  // Never a value or a token.
+  /** A user stored their own sign-in to a connector for the first time. */
+  USER_CONNECTOR_SIGN_IN_SET: 'USER_CONNECTOR_SIGN_IN_SET',
+  /** A user replaced their own sign-in to a connector. */
+  USER_CONNECTOR_SIGN_IN_UPDATED: 'USER_CONNECTOR_SIGN_IN_UPDATED',
+  /** A user removed their own sign-in to a connector. */
+  USER_CONNECTOR_SIGN_IN_REMOVED: 'USER_CONNECTOR_SIGN_IN_REMOVED',
+  /** Every user's sign-in to a connector was removed (it went back to a shared one). Metadata `count`. */
+  USER_CONNECTOR_SIGN_INS_CLEARED: 'USER_CONNECTOR_SIGN_INS_CLEARED',
   // ── Licence plane ───────────────────────────────────────────────────────
-  /** Cloud: the workspace's trial was extended by 7 days from the email link. */
+  /**
+   * Cloud: the workspace's trial was extended by 7 days, from the email link
+   * (metadata.via 'email_link') or by the server when a provider approved the
+   * user's app after the trial had run out (metadata.via 'app_approved').
+   */
   TRIAL_EXTENDED: 'TRIAL_EXTENDED',
+  /** Cloud: an admin switched invoices by email on or off, or changed their address (recipient domain only). */
+  INVOICE_EMAIL_CHANGED: 'INVOICE_EMAIL_CHANGED',
 } as const;
 
 export type SecurityEventName =

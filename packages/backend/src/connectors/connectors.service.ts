@@ -1,3 +1,4 @@
+import { withCatalogUserAgent } from './catalog-user-agent.util';
 import {
   BadRequestException,
   ConflictException,
@@ -5,26 +6,50 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  OnApplicationBootstrap,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../common/prisma.service';
 import { Connector, ConnectorType, AuthType } from '../generated/prisma/client';
+import { randomUUID } from 'crypto';
+import type { Prisma } from '../generated/prisma/client';
 import { RestEngine } from './engines/rest.engine';
+import { isLoginRequestError } from './engines/login-token.service';
 import { attachResponseMeta } from './engines/response-headers.util';
 import { SoapEngine, WsdlReadError } from './engines/soap.engine';
 import { wsdlUrlForLog } from './parsers/wsdl.parser';
 import { connectorSecretValues } from './connector-secrets.util';
+import { moveUrlCredentials, urlUserinfo } from './database-url-credentials.util';
+import { BASE_URL_SECRET_RULES, baseUrlSecrets } from './base-url-secrets.util';
+import { SECRET_GUARDED_TYPES, SecretExtractor } from './secret-extraction.util';
 import { GraphqlEngine } from './engines/graphql.engine';
-import { DatabaseEngine } from './engines/database.engine';
+import { DatabaseEngine, assertSafeSqlIdentifierVars } from './engines/database.engine';
 import { McpClientEngine } from './engines/mcp-client.engine';
 import { UserCredentialError, UserCredentialsService } from './user-credentials.service';
-import { withoutUserTokens } from './user-credential.util';
+import {
+  USER_VARIABLES_CONFIG_KEY,
+  USER_VARIABLES_FALLBACK_CONFIG_KEY,
+  effectiveVariables,
+  sharedFallbackEnabled,
+  sharedFallbackValues,
+  userVariableNames,
+  withoutUserTokens,
+} from './user-credential.util';
+import { userCredentialKey } from '../common/credential-key.util';
+import {
+  planUserVariableSwitch,
+  unreferencedUserVariables,
+  userVariableEligibilityProblem,
+  userVariablePlacementProblem,
+} from './user-variable-switch.util';
+import { getAdapter } from '../adapters/catalog';
 import { encrypt, decrypt } from '../common/crypto/encryption.util';
 import { FilesWorkerClient } from '../file-search/files-worker.client';
 import { localRootsFromEnv, parseFileSearchConfig, pickSecrets } from '../file-search/file-search-config';
 import { openEnvVarsStrict, sealEnvVars } from '../common/crypto/env-vars-at-rest';
 import { getRequiredSecret } from '../common/secrets.util';
+import { CASCADE_DELETE_TRANSACTION } from '../common/cascade-delete-transaction';
 import { describeInvalidHeaderNames, invalidConnectorHeaderNames } from '../common/http-header-name.util';
 import {
   interpolateConnectorConfig,
@@ -36,8 +61,10 @@ import { assertAbsoluteBaseUrl } from '../common/base-url-variable.util';
 import { extractSsrfBlockedHostname } from '../common/ssrf.util';
 import { connectorPageUrl, normalizeConnectorBaseUrl } from '../common/url.util';
 import { resolveAdapterIcon } from './connector-icon.util';
-import { envVarsForMcpTool, mcpPathOf } from './mcp-connector-config.util';
-import { applySchemaDefaults } from '../common/schema-defaults.util';
+import { envVarsForMcpTool, mcpPathOf, resolveMcpFixedArguments } from './mcp-connector-config.util';
+import { applyEnvDefaults, applySchemaDefaults } from '../common/schema-defaults.util';
+import { applyEnvAllowlist } from '../common/env-allowlist.util';
+import { missingRequiredDefault } from '../mcp-server/required-env-defaults';
 import { renderStaticResponse } from './static-response.util';
 import { ODataEngine, isODataBuiltinMethod } from './engines/odata.engine';
 import { EmailEngine } from './engines/email.engine';
@@ -45,8 +72,10 @@ import { EmailConnectorError } from './email/email-settings';
 import { OAuth2TokenService } from './engines/oauth2-token.service';
 import { ConnectorAuthStatusService, authCredentialRef } from './engines/connector-auth-status.service';
 import { BearerTokenRenewalService, withTokenRenewal } from './engines/bearer-token-renewal.service';
-import { connectorErrorWhen } from './error-when.util';
+import { connectorErrorWhen, connectorLargeIntegers } from './error-when.util';
 import { ResponseBodyError } from './engines/response-error.util';
+import { metaLoginFlavourOfSlug } from './engines/meta-login.util';
+import { resolveHealthcheckPath } from './healthcheck-path.util';
 
 /** Whether a URL has a query string (`?singleWsdl`), so `?wsdl` cannot simply be added. */
 function hasQueryString(url: string): boolean {
@@ -57,8 +86,42 @@ function hasQueryString(url: string): boolean {
   }
 }
 
+/**
+ * What a log line may say about a failed write: the error's code or class,
+ * never its message. A Prisma message can quote the arguments of the call,
+ * and here those include a connection string.
+ */
+function errorKind(err: unknown): string {
+  const { code, name } = (err ?? {}) as { code?: unknown; name?: unknown };
+  if (typeof code === 'string' && code) return code;
+  return typeof name === 'string' && name ? name : 'Error';
+}
+
+/** A catalog connector's install-time base URL (`config.baseUrlBaseline`), or null. */
+function baselineOf(config: unknown): string | null {
+  const value = (config as { baseUrlBaseline?: unknown } | null | undefined)?.baseUrlBaseline;
+  return typeof value === 'string' ? value : null;
+}
+
+/** Connector ids for a log line: the first few, then how many more. */
+function idsForLog(ids: string[], max = 20): string {
+  if (ids.length === 0) return '';
+  const more = ids.length > max ? `, and ${ids.length - max} more` : '';
+  return ` (${ids.slice(0, max).join(', ')}${more})`;
+}
+
+/** A connector's fields as a switch to per-user variables would store them (previewUserVariableSwitch). */
+export interface UserVariableSwitchPreview {
+  credentialScope: 'USER';
+  config: Prisma.JsonValue;
+  envVars: Prisma.JsonValue;
+  authConfig?: string;
+  baseUrl?: string;
+  headers?: Prisma.JsonValue;
+}
+
 @Injectable()
-export class ConnectorsService {
+export class ConnectorsService implements OnApplicationBootstrap {
   private readonly logger = new Logger(ConnectorsService.name);
   private readonly encryptionKey: string;
 
@@ -84,6 +147,19 @@ export class ConnectorsService {
     );
   }
 
+  onApplicationBootstrap() {
+    // Not awaited, so a large table never holds up the start. The pass
+    // catches its own errors; the catch here is for anything it did not
+    // foresee, so that nothing it does can stop the boot. The base URL pass
+    // runs after the database one, so the two never read the table at once.
+    void this.repairDatabaseUrlCredentials()
+      .catch((err) =>
+        this.logger.error(`Database connection strings not checked: ${errorKind(err)}`),
+      )
+      .then(() => this.repairBaseUrlSecrets())
+      .catch((err) => this.logger.error(`Base URL secrets not checked: ${errorKind(err)}`));
+  }
+
   async findAll(): Promise<Connector[]> {
     return this.prisma.connector.findMany({
       include: { tools: true },
@@ -105,6 +181,28 @@ export class ConnectorsService {
   ): Promise<Array<Connector & { icon: string | null }>> {
     const rows = await this.prisma.connector.findMany({
       where: { organizationId },
+      include: { tools: true },
+      orderBy: { createdAt: 'desc' },
+      ...(opts?.limit !== undefined ? { take: opts.limit } : {}),
+      ...(opts?.offset !== undefined ? { skip: opts.offset } : {}),
+    });
+    return rows.map((c) => ({ ...c, icon: resolveAdapterIcon(c) }));
+  }
+
+  /**
+   * `findByOrg` narrowed by an extra `where` (member visibility, see
+   * settings/member-visibility.service.ts `connectorWhere`). The filter is
+   * added to the workspace filter with AND, in the query, so `limit` and
+   * `offset` page over visible connectors only. Each row keeps all its tools;
+   * the caller filters them.
+   */
+  async findVisibleByOrg(
+    organizationId: string,
+    visibility: Prisma.ConnectorWhereInput,
+    opts?: { limit?: number; offset?: number },
+  ): Promise<Array<Connector & { icon: string | null }>> {
+    const rows = await this.prisma.connector.findMany({
+      where: { AND: [{ organizationId }, visibility] },
       include: { tools: true },
       orderBy: { createdAt: 'desc' },
       ...(opts?.limit !== undefined ? { take: opts.limit } : {}),
@@ -155,6 +253,11 @@ export class ConnectorsService {
     },
   ): Promise<Connector> {
     assertValidHeaderNames(data.headers, data.authConfig);
+    // A password typed into a connection string goes to the encrypted
+    // authConfig; the engine splices it back in at call time.
+    const moved =
+      data.type === 'DATABASE' ? moveUrlCredentials(data.baseUrl, data.authConfig) : null;
+    if (moved) data = { ...data, baseUrl: moved.baseUrl, authConfig: moved.authConfig };
     const encryptedAuth = data.authConfig
       ? encrypt(JSON.stringify(data.authConfig), this.encryptionKey)
       : null;
@@ -211,8 +314,37 @@ export class ConnectorsService {
       webhookSecret: string;
     }>,
   ): Promise<Connector> {
-    const existing = await this.findById(id);
+    // Only the type (base URL normalisation), the stored credential (auth
+    // status below) and the stored base URL (DATABASE credentials) are
+    // needed: loading every tool, resource and prompt here made each save as
+    // heavy as the connector was large.
+    const existing = await this.prisma.connector.findUnique({
+      where: { id },
+      select: { type: true, authConfig: true, baseUrl: true },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Connector ${id} not found`);
+    }
     assertValidHeaderNames(data.headers, data.authConfig);
+
+    if (existing.type === 'DATABASE' && data.baseUrl !== undefined) {
+      let authConfig = data.authConfig ?? this.readAuthConfig(existing.authConfig);
+      // Credentials retyped into the URL replace the ones in authConfig, as
+      // the URL is where the database form asks for them (the Basic Auth
+      // fields send authConfig themselves). An unchanged userinfo keeps the
+      // rule that credentials already in authConfig are left alone.
+      const typed = urlUserinfo(data.baseUrl);
+      const retyped = !data.authConfig && typed !== urlUserinfo(existing.baseUrl);
+      if (retyped) {
+        const { username: _username, password: _password, ...rest } = authConfig;
+        authConfig = rest;
+      }
+      const moved = moveUrlCredentials(data.baseUrl, authConfig);
+      if (moved) data = { ...data, baseUrl: moved.baseUrl, authConfig: moved.authConfig };
+      // Not movable (no password, or {{VAR}} references) but typed with a
+      // username: the URL's credentials are the ones to use from now on.
+      else if (retyped && typed !== '' && !typed.startsWith(':')) data = { ...data, authConfig };
+    }
 
     const updateData: any = { ...data };
     if (data.authConfig) {
@@ -262,6 +394,232 @@ export class ConnectorsService {
   }
 
   /**
+   * Move the credentials still written in stored DATABASE connection strings
+   * into the encrypted `auth_config`, as `create` and `update` do for a
+   * connector saved today. Connectors saved before those did it kept
+   * `user:password@` in the plaintext `base_url` until someone opened Edit
+   * and saved; this does it for them at boot.
+   *
+   * - Same rule as a save: `moveUrlCredentials` decides, and what it declines
+   *   (credentials already in authConfig, a string `new URL` cannot parse
+   *   such as ADO.NET or multi-host MongoDB, `{{VAR}}` references, no
+   *   password) stays exactly as stored and is counted as left as is. Such a
+   *   password is still masked on read (`toPublicConnector`).
+   * - The credential does not change, only where it is stored, so the token
+   *   caches and the auth status that `update` resets are not touched.
+   * - Instance-level maintenance, like `reconcileEnvVarsAtRest`: one query
+   *   over every workspace's connectors, outside `tenantTx`. Each row is then
+   *   written by id, and only if its URL and authConfig are still what was
+   *   read, so a save in between, or a second instance running the same
+   *   pass, wins. A second run finds nothing to move.
+   * - An authConfig that cannot be decrypted is never overwritten.
+   * - Never throws. Logs connector ids and counts only: no connection
+   *   string, user name, password or error message.
+   */
+  async repairDatabaseUrlCredentials(): Promise<{
+    moved: string[];
+    leftAsIs: string[];
+    failed: string[];
+  }> {
+    const moved: string[] = [];
+    const leftAsIs: string[] = [];
+    const failed: string[] = [];
+    let rows: Array<{ id: string; baseUrl: string; authConfig: string | null }>;
+    try {
+      // Userinfo needs an `@`: the rows without one, nearly all of them, are
+      // filtered out by the database.
+      rows = await this.prisma.connector.findMany({
+        where: { type: 'DATABASE', baseUrl: { contains: '@' } },
+        select: { id: true, baseUrl: true, authConfig: true },
+        orderBy: { id: 'asc' },
+      });
+    } catch (err) {
+      this.logger.error(`Database connection strings not checked: ${errorKind(err)}`);
+      return { moved, leftAsIs, failed };
+    }
+
+    for (const row of rows) {
+      let authConfig: Record<string, unknown>;
+      try {
+        authConfig = row.authConfig
+          ? (JSON.parse(decrypt(row.authConfig, this.encryptionKey)) as Record<string, unknown>)
+          : {};
+        if (!authConfig || typeof authConfig !== 'object' || Array.isArray(authConfig)) {
+          throw new Error('not an object');
+        }
+      } catch {
+        failed.push(row.id);
+        this.logger.warn(
+          `Connector ${row.id}: the stored auth config could not be read (wrong ENCRYPTION_KEY?), its connection string is left as is`,
+        );
+        continue;
+      }
+      try {
+        const next = moveUrlCredentials(row.baseUrl, authConfig);
+        if (!next) {
+          leftAsIs.push(row.id);
+          continue;
+        }
+        const { count } = await this.prisma.connector.updateMany({
+          where: { id: row.id, baseUrl: row.baseUrl, authConfig: row.authConfig },
+          data: {
+            baseUrl: normalizeConnectorBaseUrl(next.baseUrl, 'DATABASE'),
+            // Stored as `create` and `update` store it: the JSON, encrypted.
+            authConfig: encrypt(JSON.stringify(next.authConfig), this.encryptionKey),
+          },
+        });
+        // No row: it was saved, or repaired by another instance, in between.
+        (count > 0 ? moved : leftAsIs).push(row.id);
+      } catch (err) {
+        failed.push(row.id);
+        this.logger.warn(
+          `Connector ${row.id}: moving the connection string credentials failed (${errorKind(err)}), the connector is left as is`,
+        );
+      }
+    }
+
+    const summary =
+      `Database connection strings: credentials of ${moved.length} connector${moved.length === 1 ? '' : 's'} ` +
+      `moved into the encrypted auth config${idsForLog(moved)}; ` +
+      `${leftAsIs.length} left as is${idsForLog(leftAsIs)}; ` +
+      `${failed.length} failed${idsForLog(failed)}`;
+    if (failed.length > 0) this.logger.warn(summary);
+    else this.logger.log(summary);
+    return { moved, leftAsIs, failed };
+  }
+
+  /**
+   * Move the secrets still written in stored HTTP base URLs (a Bitrix24,
+   * Slack, Discord, Teams, Zapier or Make webhook token, a Telegram bot
+   * token, a `?api_key=` value, `user:password@`) into the connector's
+   * encrypted variables, leaving `{{VAR}}` in the URL. A save has done this
+   * since the extraction existed (SecretExtractor), and for webhook URLs and
+   * userinfo since its rules learned them; connectors stored before kept the
+   * secret in the plaintext `base_url` until someone saved them. This does
+   * it for them at boot, like `repairDatabaseUrlCredentials`.
+   *
+   * - The rules are a save's, minus the long-random-token heuristic
+   *   (base-url-secrets.util.ts): nobody sees a notice for what this pass
+   *   moves, so it only moves shapes that are certain. Only the secret
+   *   segment moves; host and path stay readable. `config.baseUrlBaseline`
+   *   (catalog connectors) holds the same URL and gets the same variable.
+   * - Calls are unchanged: `{{VAR}}` in a base URL is replaced verbatim from
+   *   the variables on every call (env-interpolation.util.ts), so the URL
+   *   sent is byte for byte the one stored before. A variable that already
+   *   holds the value is reused.
+   * - Variables are read as stored and decrypted strictly: a row whose
+   *   variables cannot be decrypted is never written (its secret stays, and
+   *   stays masked on read).
+   * - Instance-level maintenance, outside `tenantTx`, like the database
+   *   pass. Each row is written by id, and only if its base URL and
+   *   `updatedAt` are still what was read, so a save in between, or a
+   *   second instance running the same pass, wins. A second run finds
+   *   nothing to move.
+   * - Never throws. Logs connector ids and counts only: no URL, variable
+   *   value or error message.
+   */
+  async repairBaseUrlSecrets(): Promise<{
+    moved: string[];
+    leftAsIs: string[];
+    failed: string[];
+  }> {
+    const moved: string[] = [];
+    const leftAsIs: string[] = [];
+    const failed: string[] = [];
+    type Row = {
+      id: string;
+      name: string;
+      type: string;
+      baseUrl: string;
+      config: unknown;
+      updatedAt: Date;
+    };
+    let candidates: Row[];
+    let storedEnv: Map<string, unknown>;
+    try {
+      const rows: Row[] = await this.prisma.connector.findMany({
+        where: { type: { in: [...SECRET_GUARDED_TYPES] as ConnectorType[] } },
+        select: { id: true, name: true, type: true, baseUrl: true, config: true, updatedAt: true },
+        orderBy: { id: 'asc' },
+      });
+      candidates = rows.filter(
+        (r) => baseUrlSecrets(r.baseUrl).length > 0 || baseUrlSecrets(baselineOf(r.config)).length > 0,
+      );
+      storedEnv = new Map();
+      if (candidates.length > 0) {
+        // Raw on purpose: what is stored, before the at-rest extension, so
+        // that "cannot be decrypted" is told apart from "no variables".
+        const ids = candidates.map((r) => r.id);
+        const envRows = await this.prisma.$queryRaw<Array<{ id: string; env_vars: unknown }>>`
+          SELECT id, env_vars FROM connectors WHERE id = ANY(${ids})`;
+        for (const r of envRows) storedEnv.set(r.id, r.env_vars);
+      }
+    } catch (err) {
+      this.logger.error(`Base URL secrets not checked: ${errorKind(err)}`);
+      return { moved, leftAsIs, failed };
+    }
+
+    for (const row of candidates) {
+      const env = openEnvVarsStrict(storedEnv.get(row.id));
+      if (env === null) {
+        failed.push(row.id);
+        this.logger.warn(
+          `Connector ${row.id}: its variables could not be read (wrong ENCRYPTION_KEY?), the secret in its base URL is left as is`,
+        );
+        continue;
+      }
+      try {
+        const strings = Object.fromEntries(
+          Object.entries(env).filter(([, v]) => typeof v === 'string'),
+        ) as Record<string, string>;
+        const secrets = new SecretExtractor(row.name, strings);
+        const baseUrl = secrets.extractUrl(row.baseUrl, 'baseUrl', BASE_URL_SECRET_RULES);
+        const baseline = baselineOf(row.config);
+        const cleanedBaseline =
+          baseline === null
+            ? null
+            : secrets.extractUrl(baseline, 'config.baseUrlBaseline', BASE_URL_SECRET_RULES);
+        if (baseUrl === row.baseUrl && cleanedBaseline === baseline) {
+          leftAsIs.push(row.id);
+          continue;
+        }
+        const data: Prisma.ConnectorUpdateManyMutationInput = { baseUrl };
+        if (Object.keys(secrets.newEnvVars).length > 0) {
+          // Every stored key is kept, non-string values included; the
+          // extension encrypts the whole object on write.
+          data.envVars = { ...env, ...secrets.newEnvVars } as Prisma.InputJsonValue;
+        }
+        if (cleanedBaseline !== baseline) {
+          data.config = {
+            ...(row.config as Record<string, unknown>),
+            baseUrlBaseline: cleanedBaseline,
+          } as Prisma.InputJsonValue;
+        }
+        const { count } = await this.prisma.connector.updateMany({
+          where: { id: row.id, baseUrl: row.baseUrl, updatedAt: row.updatedAt },
+          data,
+        });
+        // No row: it was saved, or repaired by another instance, in between.
+        (count > 0 ? moved : leftAsIs).push(row.id);
+      } catch (err) {
+        failed.push(row.id);
+        this.logger.warn(
+          `Connector ${row.id}: moving the secret in its base URL failed (${errorKind(err)}), the connector is left as is`,
+        );
+      }
+    }
+
+    const summary =
+      `Base URL secrets: secrets of ${moved.length} connector${moved.length === 1 ? '' : 's'} ` +
+      `moved into encrypted variables${idsForLog(moved)}; ` +
+      `${leftAsIs.length} left as is${idsForLog(leftAsIs)}; ` +
+      `${failed.length} failed${idsForLog(failed)}`;
+    if (failed.length > 0) this.logger.warn(summary);
+    else this.logger.log(summary);
+    return { moved, leftAsIs, failed };
+  }
+
+  /**
    * Merges `patch` into the connector's existing (decrypted) authConfig and
    * re-encrypts it, instead of replacing the whole object. Used by the OAuth
    * callback so storing the freshly-issued tokens does not drop static config
@@ -292,6 +650,21 @@ export class ConnectorsService {
   }
 
   /**
+   * Store a complete authConfig the caller already merged (the Login → Token
+   * settings, where a merge also removes fields). Clears a recorded
+   * credential refusal that no longer applies, as updateAuthConfigMerge does.
+   */
+  async replaceAuthConfig(id: string, authConfig: Record<string, unknown>): Promise<Connector> {
+    await this.findByIdInternal(id);
+    const updated = await this.prisma.connector.update({
+      where: { id },
+      data: { authConfig: encrypt(JSON.stringify(authConfig), this.encryptionKey) },
+    });
+    await this.authStatus?.clear(id, { exceptRef: authCredentialRef(authConfig) });
+    return updated;
+  }
+
+  /**
    * Switch whose credential the connector's calls carry (user-credential.util).
    *
    * To USER, the connector's own tokens are removed in the same write: they
@@ -300,24 +673,151 @@ export class ConnectorsService {
    * user's own sign-in is removed: nothing uses it any more, and the
    * connector needs one authorization of its own again.
    */
-  async setCredentialScope(id: string, scope: 'SHARED' | 'USER'): Promise<Connector> {
-    const connector = await this.findByIdInternal(id);
-    if (connector.credentialScope === scope) return connector;
-    let authConfig = connector.authConfig;
-    if (scope === 'USER' && authConfig) {
-      const client = withoutUserTokens(JSON.parse(decrypt(authConfig, this.encryptionKey)));
-      authConfig = encrypt(JSON.stringify(client), this.encryptionKey);
+  /**
+   * What a switch of the credential scope writes. Nothing is stored here.
+   * With `wanted` (per-user variables) it empties the connector's own values
+   * of them and makes sure they are stored nowhere else, and throws when that
+   * cannot be guaranteed (user-variable-switch.util).
+   */
+  private scopeChange(
+    connector: Connector,
+    scope: 'SHARED' | 'USER',
+    wanted: string[],
+    /** Keep the connector's own values of `wanted` for callers without theirs (off unless asked for). */
+    sharedFallback = false,
+  ): Prisma.ConnectorUpdateInput {
+    // Read only on the way to per-user. Back to shared must work whatever is
+    // stored (an auth config that cannot be decrypted, a lapsed licence).
+    let client: Record<string, unknown> | null =
+      scope === 'USER' && connector.authConfig
+        ? withoutUserTokens(JSON.parse(decrypt(connector.authConfig, this.encryptionKey)))
+        : null;
+    const data: Prisma.ConnectorUpdateInput = { credentialScope: scope };
+    const config =
+      connector.config && typeof connector.config === 'object' && !Array.isArray(connector.config)
+        ? { ...(connector.config as Record<string, unknown>) }
+        : {};
+    if (wanted.length > 0) {
+      const slug = config.adapterSlug;
+      const planned = planUserVariableSwitch({
+        names: wanted,
+        authType: connector.authType,
+        envVars: (connector.envVars as Record<string, string> | null) ?? {},
+        authConfig: client,
+        baseUrl: connector.baseUrl,
+        headers: (connector.headers as Record<string, string> | null) ?? null,
+        config,
+        toolMappings: ((connector as { tools?: Array<{ endpointMapping: unknown }> }).tools ?? []).map(
+          (tool) => tool.endpointMapping,
+        ),
+        adapter: typeof slug === 'string' ? getAdapter(slug) : null,
+      });
+      if ('error' in planned) throw new BadRequestException(planned.error);
+      if (planned.plan.authConfig) client = planned.plan.authConfig;
+      if (planned.plan.baseUrl !== undefined) data.baseUrl = planned.plan.baseUrl;
+      if (planned.plan.headers) data.headers = planned.plan.headers;
+      const stored = (connector.envVars as Record<string, string> | null) ?? {};
+      // The plan empties them; an explicit shared fallback keeps the
+      // connector's own values for callers who have not entered theirs.
+      data.envVars = sharedFallback
+        ? {
+            ...planned.plan.envVars,
+            ...Object.fromEntries(wanted.filter((n) => typeof stored[n] === 'string').map((n) => [n, stored[n]])),
+          }
+        : planned.plan.envVars;
+      config[USER_VARIABLES_CONFIG_KEY] = wanted;
+      if (sharedFallback) config[USER_VARIABLES_FALLBACK_CONFIG_KEY] = true;
+      else delete config[USER_VARIABLES_FALLBACK_CONFIG_KEY];
+      data.config = config as Prisma.InputJsonValue;
+    } else if (USER_VARIABLES_CONFIG_KEY in config || USER_VARIABLES_FALLBACK_CONFIG_KEY in config) {
+      delete config[USER_VARIABLES_CONFIG_KEY];
+      delete config[USER_VARIABLES_FALLBACK_CONFIG_KEY];
+      data.config = config as Prisma.InputJsonValue;
     }
-    const updated = await this.prisma.connector.update({
-      where: { id },
-      data: { credentialScope: scope, authConfig },
-    });
+    if (scope === 'USER' && client) data.authConfig = encrypt(JSON.stringify(client), this.encryptionKey);
+    return data;
+  }
+
+  /**
+   * The connector as a switch to per-user variables would store it, without
+   * storing it: for testing the connection in that state first
+   * (testConnection `as`). Throws what the switch itself would refuse.
+   */
+  async previewUserVariableSwitch(id: string, userVariables: readonly string[]): Promise<UserVariableSwitchPreview> {
+    const connector = await this.findByIdInternal(id);
+    // Without the fallback: the preview is what a user's own values are tested against.
+    const data = this.scopeChange(connector, 'USER', [...userVariables]);
+    return {
+      credentialScope: 'USER',
+      config: data.config as Prisma.JsonValue,
+      envVars: data.envVars as Prisma.JsonValue,
+      ...(typeof data.authConfig === 'string' ? { authConfig: data.authConfig } : {}),
+      ...(typeof data.baseUrl === 'string' ? { baseUrl: data.baseUrl } : {}),
+      ...(data.headers !== undefined ? { headers: data.headers as Prisma.JsonValue } : {}),
+    };
+  }
+
+  async setCredentialScope(
+    id: string,
+    scope: 'SHARED' | 'USER',
+    /**
+     * `userVariables`: the variables each user enters for themselves, for a
+     * connector that is not a browser OAuth2 one. The connector's own values
+     * of them are emptied in the same write, for the reason its tokens are:
+     * a call must never carry them for someone who has not entered their own.
+     * The caller has checked the names (ConnectorsController).
+     */
+    options: {
+      userVariables?: readonly string[];
+      /**
+       * With `userVariables`: callers without their own values use the
+       * connector's (user-credential.util USER_VARIABLES_FALLBACK_CONFIG_KEY).
+       * Off unless set; turning it off empties the connector's values again.
+       */
+      sharedFallback?: boolean;
+      /** Who switched, for the security log. */
+      actorUserId?: string;
+    } = {},
+  ): Promise<Connector> {
+    const connector = await this.findByIdInternal(id);
+    const wanted = scope === 'USER' ? [...(options.userVariables ?? [])] : [];
+    const fallback = wanted.length > 0 && options.sharedFallback === true;
+    const current = userVariableNames(connector.config);
+    const sameVariables = wanted.length === current.length && wanted.every((name) => current.includes(name));
+    const sameFallback = fallback === sharedFallbackEnabled(connector.config);
+    if (connector.credentialScope === scope && sameVariables && sameFallback) return connector;
+
+    let data: Prisma.ConnectorUpdateInput;
+    if (connector.credentialScope === scope && sameVariables && wanted.length > 0) {
+      // Only the shared fallback changes. On: the connector's values (empty
+      // since the switch) are entered again through its variables. Off: they
+      // are emptied, so no call carries them any more.
+      const config = { ...((connector.config as Record<string, unknown> | null) ?? {}) };
+      if (fallback) config[USER_VARIABLES_FALLBACK_CONFIG_KEY] = true;
+      else delete config[USER_VARIABLES_FALLBACK_CONFIG_KEY];
+      data = { config: config as Prisma.InputJsonValue };
+      if (!fallback) {
+        const envVars = { ...((connector.envVars as Record<string, string> | null) ?? {}) };
+        for (const name of wanted) envVars[name] = '';
+        data.envVars = envVars;
+      }
+    } else {
+      data = this.scopeChange(connector, scope, wanted, fallback);
+    }
+    const updated = await this.prisma.connector.update({ where: { id }, data });
     this.oauth2TokenService?.forget(id);
+    this.odataEngine?.forget(id);
     await this.authStatus?.clear(id);
     if (scope === 'SHARED') {
-      await this.userCredentials?.removeAll(id, connector.organizationId);
+      await this.userCredentials?.removeAll(id, connector.organizationId, options.actorUserId);
     }
-    this.logger.log(`Connector ${id}: credentials are now ${scope === 'USER' ? 'per user' : 'shared'}`);
+    this.logger.log(
+      `Connector ${id}: credentials are now ${
+        scope === 'USER'
+          ? `per user${wanted.length > 0 ? ` (${wanted.length} variables${fallback ? ', shared fallback on' : ''})` : ''}`
+          : 'shared'
+      }`,
+    );
     return updated;
   }
 
@@ -368,14 +868,43 @@ export class ConnectorsService {
   }
 
   async remove(id: string): Promise<void> {
-    await this.findById(id);
+    const connector = await this.findById(id);
+    const slug = (connector.config as { adapterSlug?: unknown } | null)?.adapterSlug;
+    if (metaLoginFlavourOfSlug(slug)) {
+      // Meta Platform Terms: Instagram data goes when the user deletes the
+      // connector. Its tool-call log rows (with tool outputs) would cascade
+      // with its tools anyway; delete them explicitly, in the same
+      // transaction, so that keeps holding if the relation ever changes.
+      // A busy connector has many log rows and its delete cascades further,
+      // which can take longer than Prisma's default 5 s transaction timeout.
+      await this.prisma.$transaction([
+        this.prisma.toolInvocation.deleteMany({
+          where: { connectorId: id, organizationId: connector.organizationId },
+        }),
+        this.prisma.connector.delete({ where: { id } }),
+      ], CASCADE_DELETE_TRANSACTION);
+      return;
+    }
     await this.prisma.connector.delete({ where: { id } });
   }
 
   async testConnection(
     id: string,
-    /** Who tests: a connector with per-user credentials is tested with that user's own sign-in. */
-    options: { userId?: string } = {},
+    /**
+     * Who tests: a connector with per-user credentials is tested with that
+     * user's own sign-in. `userVariables` tests values the user has typed and
+     * not saved yet (a connector with per-user variables), instead of the
+     * stored ones.
+     */
+    options: {
+      userId?: string;
+      userVariables?: Record<string, string>;
+      /**
+       * Test the connector as it would be stored after a change that is not
+       * written yet (previewUserVariableSwitch), instead of as it is.
+       */
+      as?: UserVariableSwitchPreview;
+    } = {},
   ): Promise<{
     ok: boolean;
     message: string;
@@ -386,7 +915,9 @@ export class ConnectorsService {
      *
      *   ok           — 2xx response
      *   auth_failed  — 401 / 403: handshake reached the API, credentials rejected
-     *   not_found    — 404: URL reachable but the healthcheck path doesn't exist
+     *   not_found    — 404: URL reachable but the healthcheck path doesn't exist;
+     *                  also 400/405 at the bare base URL of a REST connector
+     *                  that has no test path anywhere
      *   unreachable  — DNS/network/SSRF/timeout
      *   unsupported  — connector type with no test implementation yet
      *   error        — anything else (5xx, parse error, etc.)
@@ -401,7 +932,8 @@ export class ConnectorsService {
     httpStatus?: number;
     suggestedFix?: { action: string; hostname?: string; url?: string };
   }> {
-    const connector = await this.findById(id);
+    const stored = await this.findById(id);
+    const connector = options.as ? { ...stored, ...options.as } : stored;
 
     // File Search: the worker connects and lists the folder; this process never does.
     if ((connector.type as string) === 'FILE_SEARCH') {
@@ -428,16 +960,67 @@ export class ConnectorsService {
       }
     }
 
+    // The connector's own path, else its catalog adapter's, else "/".
+    const healthcheck = resolveHealthcheckPath(connector);
+
+    // The key of a test with values not stored yet; what engines cached under it is dropped afterwards.
+    let oneOffKey: string | undefined;
     try {
       // Same substitution the tool path does, so Test connection exercises the
       // credentials the workspace actually has rather than the placeholders the
       // adapter shipped with.
-      const envVars = (connector.envVars as Record<string, string> | null) || {};
+      let envVars = (connector.envVars as Record<string, string> | null) || {};
+      let credentialKey = connector.id;
+      // Per-user variables (config.userVariables): the tester's own values,
+      // or the ones just typed, in place of the connector's. Never the
+      // connector's own value of such a variable.
+      const userVariables = connector.credentialScope === 'USER' ? userVariableNames(connector.config) : [];
+      if (userVariables.length > 0) {
+        if (!this.userCredentials) {
+          return { ok: false, kind: 'auth_failed', message: 'Per-user sign-in is not available on this server.' };
+        }
+        // A user's value never decides where the test connects to, and
+        // never reaches a sign-in that is not one for per-user values.
+        const storedAuthConfig = connector.authConfig
+          ? JSON.parse(decrypt(connector.authConfig, this.encryptionKey))
+          : undefined;
+        const misplaced =
+          userVariableEligibilityProblem({
+            type: connector.type,
+            authType: connector.authType,
+            authConfig: storedAuthConfig,
+            config: connector.config,
+            webhookEnabled: connector.webhookEnabled,
+          }) ?? userVariablePlacementProblem(userVariables, { ...connector, authConfig: storedAuthConfig });
+        if (misplaced) return { ok: false, kind: 'error', message: misplaced };
+        if (options.userVariables) {
+          envVars = effectiveVariables(envVars, userVariables, options.userVariables);
+          // A key of its own: nothing an engine cached for the values the
+          // user had before may answer for the new ones.
+          credentialKey = `${userCredentialKey(connector.id, options.userId ?? 'unsaved')}:check:${randomUUID()}`;
+          oneOffKey = credentialKey;
+        } else {
+          try {
+            const own = await this.userCredentials.variablesForCall({
+              connectorId: connector.id,
+              connectorName: connector.name,
+              organizationId: connector.organizationId,
+              userId: options.userId,
+              userVariables,
+              sharedFallback: sharedFallbackValues(connector.config, connector.envVars, userVariables),
+            });
+            envVars = effectiveVariables(envVars, userVariables, own.userVars);
+            credentialKey = own.credentialKey;
+          } catch (err: any) {
+            if (err instanceof UserCredentialError) return { ok: false, kind: 'auth_failed', message: err.message };
+            throw err;
+          }
+        }
+      }
       let storedAuth: Record<string, unknown> | undefined = connector.authConfig
         ? interpolateDeep(JSON.parse(decrypt(connector.authConfig, this.encryptionKey)), envVars)
         : undefined;
-      let credentialKey = connector.id;
-      if (connector.credentialScope === 'USER') {
+      if (connector.credentialScope === 'USER' && userVariables.length === 0) {
         if (!this.userCredentials) {
           return { ok: false, kind: 'auth_failed', message: 'Per-user sign-in is not available on this server.' };
         }
@@ -458,12 +1041,12 @@ export class ConnectorsService {
       }
       const authConfig = withTokenRenewal(connector.authType, storedAuth, connector.config, envVars);
       const baseUrl = interpolateDeep(connector.baseUrl, envVars);
-      const headers = interpolateDeep(
-        (connector.headers as Record<string, string>) || undefined,
-        envVars,
+      const headers = withCatalogUserAgent(
+        interpolateDeep((connector.headers as Record<string, string>) || undefined, envVars),
+        connector.config,
       );
-      // Masked in the engines' log lines.
-      const logSecrets = connectorSecretValues(connector);
+      // Masked in the engines' log lines (a user's own values included).
+      const logSecrets = connectorSecretValues({ ...connector, envVars });
 
       // A connector whose credentials were never filled in would otherwise send
       // "{{MY_TOKEN}}" upstream and report the vendor's complaint about it,
@@ -485,11 +1068,12 @@ export class ConnectorsService {
 
       switch (connector.type) {
         case 'REST': {
-          // Use the configured healthcheckPath if set (auto-detected on
-          // OpenAPI import, or set by the user). Falls back to "/" — many
-          // APIs without a root handler return 404 there, which we surface
-          // as kind: 'not_found' with a hint to set the path.
-          const path = connector.healthcheckPath || '/';
+          // The configured healthcheckPath (auto-detected on OpenAPI import,
+          // set by the user, or copied from the catalog), else the catalog
+          // adapter's current one, else "/". Many APIs have no handler at
+          // "/" and answer 400, 404 or 405 there; classifyTestError reports
+          // that as a missing test path, not as a broken connector.
+          const path = healthcheck.path;
           await this.restEngine.execute(
             {
               baseUrl,
@@ -501,6 +1085,7 @@ export class ConnectorsService {
               // spent one, and its next refresh was refused as revoked.
               connectorId: credentialKey,
               errorWhen: connectorErrorWhen(connector.config),
+              largeIntegers: connectorLargeIntegers(connector.config),
               logSecrets,
             },
             { method: 'GET', path },
@@ -523,8 +1108,10 @@ export class ConnectorsService {
           );
           break;
         case 'DATABASE':
+          // The interpolated URL, as on a tool call: a connection string
+          // written with {{VAR}} tests the way it runs.
           await this.databaseEngine.testConnection({
-            baseUrl: connector.baseUrl,
+            baseUrl,
             authType: connector.authType,
             authConfig,
           });
@@ -605,7 +1192,16 @@ export class ConnectorsService {
       }
       return { ok: true, kind: 'ok', message: 'Connection successful' };
     } catch (error: any) {
-      return this.classifyTestError(error, connector.healthcheckPath || '/');
+      // Only a REST test sends a request to the healthcheck path. GraphQL and
+      // the other types never read it, so "set a test path" would be wrong
+      // advice there and could hide a real credential error behind it.
+      const baseUrlOnly = connector.type === 'REST' && healthcheck.source === 'default';
+      return this.classifyTestError(error, healthcheck.path, baseUrlOnly);
+    } finally {
+      if (oneOffKey) {
+        this.odataEngine?.forget(oneOffKey);
+        this.oauth2TokenService?.forget(oneOffKey);
+      }
     }
   }
 
@@ -765,6 +1361,8 @@ export class ConnectorsService {
   private classifyTestError(
     error: any,
     healthcheckPath: string,
+    /** No test path is set anywhere: the request went to the base URL itself. */
+    baseUrlOnly = false,
   ): {
     ok: false;
     message: string;
@@ -782,13 +1380,58 @@ export class ConnectorsService {
 
     // HTTP responses (axios)
     const status: number | undefined = error?.response?.status;
+    // The Login → Token login failed: the healthcheck was never sent, so the
+    // result names the login and its answer, not the healthcheck path.
+    if (isLoginRequestError(error)) {
+      const kind =
+        status === 401 || status === 403
+          ? 'auth_failed'
+          : status === 404 || status === 405
+            ? 'not_found'
+            : status === undefined && /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|timeout|SSRF guard/i.test(String(error?.message ?? ''))
+              ? 'unreachable'
+              : 'error';
+      return {
+        ok: false,
+        kind,
+        ...(typeof status === 'number' ? { httpStatus: status } : {}),
+        message: [error.message, error.hint].filter((v) => typeof v === 'string' && v).join(' '),
+      };
+    }
     if (status === 401 || status === 403) {
       return {
         ok: false,
         kind: 'auth_failed',
         httpStatus: status,
         message:
-          'Auth handshake reached the API, but the credentials were rejected. Update authConfig and retry.',
+          'Auth handshake reached the API, but the credentials were rejected. Update authConfig and retry.' +
+          // A Login → Token header that replaced a connector header says so.
+          (typeof error?.hint === 'string' && error.hint ? ` ${error.hint}` : ''),
+      };
+    }
+    // Meta's Graph API answers a refused or expired token with HTTP 400
+    // (error code 190; 10 and 200-299 are missing permissions), not 401.
+    if (status === 400 && isTokenRefusalBody(error?.response?.data)) {
+      return {
+        ok: false,
+        kind: 'auth_failed',
+        httpStatus: status,
+        message: 'The API rejected the access token or one of its permissions. Authorize again or update the token, then retry.',
+      };
+    }
+    // No test path anywhere, so the request went to the bare base URL. Plenty
+    // of APIs have nothing there and answer 400 (Meta's Graph API:
+    // "Unsupported get request"), 404 or 405 whatever the credentials are.
+    // That is a missing test path, not a broken connector.
+    if (baseUrlOnly && (status === 400 || status === 404 || status === 405)) {
+      return {
+        ok: false,
+        kind: 'not_found',
+        httpStatus: status,
+        message:
+          `The API answered HTTP ${status} at its base URL, which has no endpoint to test; ` +
+          'this does not show whether the credentials work. Set Connector.healthcheckPath to an ' +
+          'endpoint that only reads (e.g. /me or /health) and test again.',
       };
     }
     if (status === 404) {
@@ -806,7 +1449,7 @@ export class ConnectorsService {
         ok: false,
         kind: 'error',
         httpStatus: status,
-        message: `Healthcheck returned HTTP ${status}.`,
+        message: `Healthcheck path "${healthcheckPath}" returned HTTP ${status}.`,
       };
     }
 
@@ -878,10 +1521,65 @@ export class ConnectorsService {
      * `userId`: who runs it. A connector with per-user credentials runs with
      * that user's own sign-in, as their MCP calls do, and refuses without one.
      */
-    options: { useProxy?: boolean; userId?: string } = {},
+    options: { useProxy?: boolean; userId?: string; responseMapping?: { render?: unknown } } = {},
   ): Promise<unknown> {
+    // Per-user variables (config.userVariables): the caller's own values in
+    // place of the connector's, as on a call through MCP (DynamicMcpTools),
+    // and nothing sent when the caller has none or the connector no longer
+    // refers to the variable.
+    const userVariables = connector.credentialScope === 'USER' ? userVariableNames(connector.config) : [];
+    let ownVariables: { userVars: Record<string, string>; credentialKey: string } | undefined;
+    if (userVariables.length > 0) {
+      if (!this.userCredentials) {
+        throw new Error('Per-user sign-in is not available on this server. No request was sent to the API.');
+      }
+      const asStored = {
+        baseUrl: connector.baseUrl,
+        headers: connector.headers,
+        authConfig: connector.authConfig ? JSON.parse(decrypt(connector.authConfig, this.encryptionKey)) : undefined,
+        config: connector.config,
+      };
+      const unused = unreferencedUserVariables(
+        userVariables,
+        asStored,
+        [
+          endpointMapping,
+          ...((connector as { tools?: Array<{ endpointMapping: unknown }> }).tools ?? []).map((t) => t.endpointMapping),
+        ],
+      );
+      if (unused.length > 0) {
+        throw new Error(
+          `The connector "${connector.name.slice(0, 80)}" asks every user for their own ${unused.join(', ')}, ` +
+            'but no longer uses it. No request was sent to the API. Put the variable back where the credential ' +
+            'goes, or switch the connector back to a shared sign-in.',
+        );
+      }
+      const misplaced =
+        userVariableEligibilityProblem({
+          type: connector.type,
+          authType: connector.authType,
+          authConfig: asStored.authConfig,
+          config: connector.config,
+          webhookEnabled: connector.webhookEnabled,
+        }) ?? userVariablePlacementProblem(userVariables, asStored, [endpointMapping]);
+      if (misplaced) {
+        throw new Error(
+          `${misplaced} No request was sent to the API. Change the connector, or switch it back to a shared sign-in.`,
+        );
+      }
+      ownVariables = await this.userCredentials.variablesForCall({
+        connectorId: connector.id,
+        connectorName: connector.name,
+        organizationId: connector.organizationId,
+        userId: options.userId,
+        userVariables,
+        sharedFallback: sharedFallbackValues(connector.config, connector.envVars, userVariables),
+      });
+    }
     // Inject env vars as parameter defaults
-    const envVars = connector.envVars as Record<string, string> | undefined;
+    const envVars = ownVariables
+      ? effectiveVariables(connector.envVars as Record<string, string> | null, userVariables, ownVariables.userVars)
+      : (connector.envVars as Record<string, string> | undefined);
     // A remote MCP server gets them as tool arguments: only the names its
     // schema lists, as on a real call (DynamicMcpTools).
     const injected =
@@ -891,7 +1589,19 @@ export class ConnectorsService {
           Object.entries(injected).filter(([k]) => params[k] === undefined),
         ) }
       : params;
-    const mergedParams = applySchemaDefaults(parameters, withEnv);
+    // A parameter left out takes the variable the tool names for it (envDefaults),
+    // and one limited to a variable's list (envAllowlist) is filled or refused.
+    const mergedParams = applySchemaDefaults(
+      parameters,
+      applyEnvAllowlist(endpointMapping, applyEnvDefaults(endpointMapping, withEnv, envVars), envVars),
+    );
+    // Refused before sending, as on a real call (DynamicMcpTools).
+    const missingDefault = missingRequiredDefault(
+      (connector.config as { adapterSlug?: string } | null | undefined)?.adapterSlug,
+      endpointMapping,
+      mergedParams,
+    );
+    if (missingDefault) throw missingDefault;
 
     // Static response tools — return text immediately without engine dispatch.
     //
@@ -920,8 +1630,8 @@ export class ConnectorsService {
           resolveVars,
         )
       : undefined;
-    let credentialKey: string | undefined;
-    if (connector.credentialScope === 'USER') {
+    let credentialKey: string | undefined = ownVariables?.credentialKey;
+    if (connector.credentialScope === 'USER' && !ownVariables) {
       if (!this.userCredentials) {
         throw new Error('Per-user sign-in is not available on this server. No request was sent to the API.');
       }
@@ -934,6 +1644,15 @@ export class ConnectorsService {
       });
       authConfig = resolved.authConfig;
       credentialKey = resolved.credentialKey;
+    }
+    // Table-name variables of a DATABASE connector (config.sqlIdentifierVars)
+    // are checked before they become SQL text, exactly as DynamicMcpTools does.
+    if ((connector.type as string) === 'DATABASE') {
+      assertSafeSqlIdentifierVars(
+        (connector.config as { sqlIdentifierVars?: unknown } | null)?.sqlIdentifierVars,
+        endpointMapping.path,
+        envVars ?? {},
+      );
     }
     const { config: resolved, endpointMapping: resolvedMapping } =
       interpolateConnectorConfig(
@@ -961,6 +1680,17 @@ export class ConnectorsService {
       toolName ? `the connector behind ${toolName}` : `the "${connector.name}" connector`,
       connectorPageUrl(connector.id),
     );
+    // Arguments an MCP bridge sends with every call (mcpFixedArguments), as
+    // on a real call (DynamicMcpTools).
+    const mcpFixedArguments =
+      connector.type === 'MCP' ? resolveMcpFixedArguments(connector.config, envVars) : undefined;
+    if (mcpFixedArguments) {
+      assertNoUnresolvedPlaceholders(
+        { body: mcpFixedArguments },
+        toolName ? `the connector behind ${toolName}` : `the "${connector.name}" connector`,
+        connectorPageUrl(connector.id),
+      );
+    }
     assertAbsoluteBaseUrl(
       {
         baseUrl: resolved.baseUrl,
@@ -976,14 +1706,19 @@ export class ConnectorsService {
       baseUrl: resolved.baseUrl,
       authType: connector.authType,
       authConfig: withTokenRenewal(connector.authType, authConfig, connector.config, envVars),
-      headers: resolved.headers as Record<string, string>,
+      headers: withCatalogUserAgent(resolved.headers as Record<string, string>, connector.config) as Record<string, string>,
       specUrl: connector.specUrl ?? undefined,
       connectorId: credentialKey ?? connector.id,
       errorWhen: connectorErrorWhen(connector.config),
-      logSecrets: connectorSecretValues(connector),
+      largeIntegers: connectorLargeIntegers(connector.config),
+      // The caller's own values included, when the connector asks for them.
+      logSecrets: connectorSecretValues({ ...connector, envVars }),
+      // Lets the test run take an uploaded file (amcp-file:) of this workspace.
+      organizationId: connector.organizationId,
       ...(options.useProxy && process.env.CONNECTOR_PROXY_URL
         ? { proxyUrl: process.env.CONNECTOR_PROXY_URL }
         : {}),
+      ...(mcpFixedArguments ? { fixedArguments: mcpFixedArguments } : {}),
     };
 
     if (
@@ -1012,6 +1747,9 @@ export class ConnectorsService {
 
     switch (connector.type) {
       case 'REST': {
+        if (options.responseMapping?.render !== undefined && options.responseMapping.render !== null) {
+          return this.restEngine.execute(config, endpointMapping, mergedParams, options.responseMapping);
+        }
         // The in-app "Run Test" must show what a model will see, so a tool
         // that asked for response headers gets them here as well.
         const wanted = (endpointMapping as { exposeHeaders?: string[] }).exposeHeaders;
@@ -1544,4 +2282,27 @@ function assertValidHeaderNames(
 ): void {
   const invalid = invalidConnectorHeaderNames(headers, authConfig);
   if (invalid.length > 0) throw new BadRequestException(describeInvalidHeaderNames(invalid));
+}
+
+/**
+ * A Graph-API style error body (Meta) that refuses the token or its
+ * permissions: 190 invalid or expired token, 102 session, 10 and 200-299
+ * missing permission, all of type OAuthException. Meta also labels plain
+ * request errors such as code 100 ("nonexisting field") OAuthException, so
+ * the type alone decides nothing.
+ */
+function isTokenRefusalBody(data: unknown): boolean {
+  let body = data;
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      return false;
+    }
+  }
+  const err = (body as { error?: { type?: unknown; code?: unknown } } | null | undefined)?.error;
+  if (!err || err.type !== 'OAuthException') return false;
+  const code = err.code;
+  if (typeof code !== 'number') return false;
+  return code === 190 || code === 102 || code === 10 || (code >= 200 && code <= 299);
 }

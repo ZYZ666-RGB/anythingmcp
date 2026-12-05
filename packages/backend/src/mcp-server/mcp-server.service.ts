@@ -324,9 +324,7 @@ export class McpServerService implements OnModuleInit {
   ): Promise<void> {
     const { syncKg = true, notifySessions = true } = opts;
     // Remove old tools from both registries
-    const oldTools = this.toolRegistry
-      .getAllTools()
-      .filter((t) => t.connectorId === connectorId);
+    const oldTools = this.toolRegistry.getToolsForConnectors([connectorId]);
     this.toolRegistry.unregisterConnectorTools(connectorId);
     for (const tool of oldTools) {
       // Only drop from the upstream MCP registry if no other connector
@@ -364,12 +362,26 @@ export class McpServerService implements OnModuleInit {
     // Push tools/list_changed to any live stateful MCP sessions whose surface
     // this affects. Fire-and-forget: must never block or fail a tool reload.
     if (notifySessions) {
-      this.sessionManager
-        .notifyToolsChanged()
-        .catch((e) =>
-          this.logger.warn(`MCP session notify failed: ${e.message}`),
-        );
+      this.notifySessionsOfConnector(connectorId, !!connector).catch((e) =>
+        this.logger.warn(`MCP session notify failed: ${e.message}`),
+      );
     }
+  }
+
+  /**
+   * Only sessions on servers that carry the connector can see its tools, so
+   * only those rebuild (each rebuild runs several queries; telling every
+   * session in every workspace made one connector save an N+1). A deleted
+   * connector has no server rows left, so every session is told.
+   */
+  private async notifySessionsOfConnector(connectorId: string, exists: boolean): Promise<void> {
+    if (!this.sessionManager.hasSessions()) return;
+    if (!exists) return this.sessionManager.notifyToolsChanged();
+    const rows = await this.prisma.mcpServerConnector.findMany({
+      where: { connectorId },
+      select: { mcpServerId: true },
+    });
+    await this.sessionManager.notifyToolsChanged(rows.map((r) => r.mcpServerId));
   }
 
   /**
@@ -378,7 +390,8 @@ export class McpServerService implements OnModuleInit {
    *
    * The handler checks role-based access: if the requesting user has a
    * custom MCP role, only tools assigned to that role are executable.
-   * ADMIN users and users without a custom role have unrestricted access.
+   * ADMIN users have unrestricted access. Users without a custom role have it
+   * only while the workspace has no tool whitelist (see RolesService.getAllowedToolIds).
    */
   private registerMcpTool(
     name: string,
@@ -429,6 +442,7 @@ export class McpServerService implements OnModuleInit {
           organizationId: user?.organizationId,
           authMethod: user?.authMethod || 'none',
           apiKeyName: user?.apiKeyName,
+          supportKeyId: user?.supportKeyId,
           // The OAuth client the access token was issued to (`azp` on access
           // tokens, `client_id` on refresh ones), for the blocked-trial event.
           oauthClientId:

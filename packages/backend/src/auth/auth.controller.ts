@@ -1,3 +1,4 @@
+import { LicenseGuardService } from '../license/license-guard.service';
 import {
   Controller,
   Post,
@@ -19,13 +20,15 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { AuthGuard } from '@nestjs/passport';
 import { Throttle } from '@nestjs/throttler';
-import { IsEmail, IsString, MinLength, IsOptional, IsEnum, IsBoolean, Equals, Matches, IsArray, ValidateNested } from 'class-validator';
+import { IsEmail, IsString, MinLength, MaxLength, IsOptional, IsEnum, IsBoolean, Equals, Matches, IsArray, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { UserRole } from '../generated/prisma/client';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { Response } from 'express';
 import { AuthService } from './auth.service';
+import { TurnstileService } from './turnstile.service';
+import { validateDashboardPayload } from './jwt.strategy';
 import { UsersService } from '../users/users.service';
 import { McpServersService } from '../mcp-servers/mcp-servers.service';
 import { PrismaService } from '../common/prisma.service';
@@ -43,9 +46,20 @@ import { Roles, RolesGuard } from './roles.guard';
 import { SelfHostedOnlyGuard } from '../common/self-hosted-only.guard';
 import { EditionService } from '../ee/licensing/edition.service';
 import { SignupAttributionDto } from './signup-attribution.dto';
-import { DISPOSABLE_EMAIL_MESSAGE, isDisposableEmail } from './disposable-email.util';
+import { DISPOSABLE_EMAIL_MESSAGE, disposableEmailCheckEnabled, isDisposableEmail } from './disposable-email.util';
+import { PasswordBreachService } from './password-breach.service';
 import { emailLookupWhere, normalizeEmail, sameEmail } from '../common/email.util';
 import { maskEmail } from './mcp-email-verification';
+import { EmailVerificationService, MAX_CODES_PER_HOUR } from './email-verification.service';
+import { RedisService } from '../common/redis.service';
+import { findInvitationByToken, hashInviteToken, newInviteToken } from './invite-token.util';
+import {
+  PasswordSignInLimiter,
+  signInPausedException,
+  type PasswordSignInAccount,
+  type PasswordSignInCheck,
+  type PasswordSignInContext,
+} from './password-sign-in-limiter';
 
 /**
  * Registration and password reset answer the same whether or not the address
@@ -94,6 +108,16 @@ class LoginDto {
   @IsString()
   @MinLength(8)
   password: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Cloudflare Turnstile token from the form\'s widget. Required only when the server has Turnstile turned on ' +
+      '(`turnstileSiteKey` in GET /health/server-info).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^a-zA-Z0-9]).{8,}$/;
@@ -136,6 +160,16 @@ export class RegisterDto {
   @ValidateNested()
   @Type(() => SignupAttributionDto)
   attribution?: SignupAttributionDto;
+
+  @ApiPropertyOptional({
+    description:
+      'Cloudflare Turnstile token from the form\'s widget. Required only when the server has Turnstile turned on ' +
+      '(`turnstileSiteKey` in GET /health/server-info).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 class VerifyEmailDto {
@@ -148,6 +182,16 @@ class ForgotPasswordDto {
   @ApiProperty({ description: 'Email to send the reset link to.' })
   @IsEmail()
   email: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Cloudflare Turnstile token from the form\'s widget. Required only when the server has Turnstile turned on ' +
+      '(`turnstileSiteKey` in GET /health/server-info).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 class ResetPasswordDto {
@@ -235,7 +279,58 @@ export class AuthController {
     private readonly productEvents: ProductEventService,
     private readonly edition: EditionService,
     @Optional() private readonly adsSignup?: AdsSignupService,
-  ) {}
+    @Optional() private readonly licenseGuard?: LicenseGuardService,
+    @Optional() redis?: RedisService,
+    // Sign-in attempt limits per address. Optional only so specs that build
+    // this controller by hand can leave it out; Nest always provides it.
+    @Optional() private readonly signInLimiter?: PasswordSignInLimiter,
+    // Breached-password check (sign-up, invite acceptance, reset). Optional
+    // for the same reason; when absent nothing is checked.
+    @Optional() private readonly passwordBreach?: PasswordBreachService,
+    // Cloudflare Turnstile, off unless configured. Optional for the same
+    // reason; when absent nothing is checked.
+    @Optional() private readonly turnstile?: TurnstileService,
+  ) {
+    // Built from this controller's own dependencies (it is stateless), so the
+    // dashboard endpoints and the MCP authorization page share one
+    // implementation without changing how this controller is constructed.
+    // Redis (or, without it, the per-process fallback) holds the wrong-code
+    // count, so both pages count against the same account.
+    this.verification = new EmailVerificationService(
+      prisma,
+      usersService,
+      emailService,
+      configService,
+      licenseService,
+      adsSignup,
+      redis,
+    );
+  }
+
+  /** Issuing and checking email verification codes (shared with LoginController). */
+  private readonly verification: EmailVerificationService;
+
+  /** Who is signing in with a password, for the sign-in events. */
+  private signInContext(req: any, surface: PasswordSignInContext['surface']): PasswordSignInContext {
+    return { surface, ip: req?.ip ?? null, userAgent: req?.headers?.['user-agent'] ?? null };
+  }
+
+  /**
+   * Refuses a password sign-in while the address is paused, before any
+   * password is compared: status 429, the wait in Retry-After.
+   */
+  private async refuseIfPaused(
+    req: any,
+    email: string,
+    ctx: PasswordSignInContext,
+    account?: PasswordSignInAccount | null,
+  ): Promise<void> {
+    const check: PasswordSignInCheck = (await this.signInLimiter?.check(email)) ?? { paused: false };
+    if (!check.paused) return;
+    this.signInLimiter?.refused(email, ctx, account);
+    req?.res?.setHeader?.('Retry-After', String(Math.ceil(check.retryAfterMs / 1000)));
+    throw signInPausedException(check);
+  }
 
   private getFrontendUrl(_req?: any): string {
     // SECURITY: we deliberately ignore req.headers.origin / req.headers.referer
@@ -250,18 +345,20 @@ export class AuthController {
   }
 
   /**
-   * The verified dashboard-session email on a request, or null. Used to let an
+   * The user behind the request's dashboard session, or null. Used to let an
    * already-signed-in owner accept an invitation to one of their other
-   * addresses without re-typing a password. Never throws: a missing, malformed
-   * or expired token is simply "no session".
+   * addresses without re-typing a password. The bearer must be a dashboard
+   * session exactly as JwtStrategy accepts one (signature and expiry, not an
+   * MCP token, the user still exists, not revoked by `sessionsValidFrom`, an
+   * active membership). Never throws: anything else is simply "no session".
    */
-  private sessionEmailFromRequest(req: any): string | null {
+  private async sessionUserFromRequest(req: any): Promise<{ id: string; email: string } | null> {
     const header: string | undefined = req?.headers?.authorization;
     if (!header?.startsWith('Bearer ')) return null;
     try {
       const payload = this.authService.verifyToken(header.slice(7).trim());
-      const email = (payload as any)?.email;
-      return typeof email === 'string' ? normalizeEmail(email) : null;
+      const session = await validateDashboardPayload(payload, this.prisma);
+      return { id: session.sub, email: normalizeEmail(session.email) };
     } catch {
       return null;
     }
@@ -270,37 +367,10 @@ export class AuthController {
   private async createAndSendVerificationCode(
     userId: string,
     email: string,
-    req?: any,
+    _req?: any,
     opts: { sendInBackground?: boolean } = {},
   ): Promise<boolean> {
-    // Invalidate old tokens
-    await this.prisma.emailVerificationToken.updateMany({
-      where: { userId, usedAt: null },
-      data: { usedAt: new Date() },
-    });
-
-    // Generate 6-digit code + UUID link token
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const linkToken = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-
-    await this.prisma.emailVerificationToken.create({
-      data: { userId, token: linkToken, code, expiresAt },
-    });
-
-    // Link straight to the instance's verify-email page (the anythingmcp.com
-    // hop 404s behind the marketing site's i18n middleware).
-    const instanceUrl = this.getFrontendUrl(req);
-    const verifyUrl = `${instanceUrl}/verify-email?token=${linkToken}`;
-
-    // Send email
-    const send = this.emailService.sendVerificationEmail(email, code, verifyUrl).catch((err) => {
-      this.logger.error(`Failed to send verification email to ${maskEmail(email)}: ${err}`);
-      return false;
-    });
-    // The code exists either way; only the delivery is left running.
-    if (opts.sendInBackground) return true;
-    return send;
+    return this.verification.sendCode(userId, email, opts);
   }
 
   @Post('login/recovery')
@@ -364,18 +434,28 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Login with email and password' })
   async login(@Req() req: any, @Body() dto: LoginDto) {
+    // Before the address is looked at, so the answer says nothing about it.
+    await this.turnstile?.assertHuman(dto.turnstileToken, req?.ip);
+    const signIn = this.signInContext(req, 'dashboard');
     const user = await this.usersService.findByEmail(dto.email);
+
+    // Sign-in attempt limits per address: while paused, refuse before any
+    // password is compared, for an address with an account or without one.
+    await this.refuseIfPaused(req, dto.email, signIn, user);
+
     if (!user) {
       // Same bcrypt work as a wrong password, so the time taken does not say
       // whether the address has an account.
       this.dummyHash ??= this.authService.hashPassword(crypto.randomBytes(16).toString('hex'));
       await this.authService.comparePassword(dto.password, await this.dummyHash);
+      await this.signInLimiter?.failed(dto.email, 'unknown_account', signIn);
       throw new UnauthorizedException('Invalid email or password');
     }
 
     // SSO-only account: refuse the password path entirely. Checked BEFORE the
     // bcrypt compare so a disabled account cannot be used as a password oracle.
     if (user.passwordLoginDisabled) {
+      await this.signInLimiter?.failed(dto.email, 'password_login_disabled', signIn, user);
       throw new UnauthorizedException(
         'Password sign-in is disabled for this account. Use your organization sign-in.',
       );
@@ -385,6 +465,7 @@ export class AuthController {
     // as the per-account flag: comparing first would turn this into an oracle
     // for whether a password is correct on an account that cannot use one.
     if (await this.ssoEnforcement.isPasswordLoginBlocked(user.id)) {
+      await this.signInLimiter?.failed(dto.email, 'password_login_disabled', signIn, user);
       throw new UnauthorizedException(
         'This workspace requires single sign-on. Use your organization sign-in, or a recovery code if you cannot reach it.',
       );
@@ -393,6 +474,7 @@ export class AuthController {
     // `passwordHash` is nullable for SSO-provisioned users — never hand null to
     // bcrypt, which would throw a 500 instead of failing the login cleanly.
     if (!user.passwordHash) {
+      await this.signInLimiter?.failed(dto.email, 'wrong_password', signIn, user);
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -401,8 +483,10 @@ export class AuthController {
       user.passwordHash,
     );
     if (!isValid) {
+      await this.signInLimiter?.failed(dto.email, 'wrong_password', signIn, user);
       throw new UnauthorizedException('Invalid email or password');
     }
+    await this.signInLimiter?.succeeded(dto.email, signIn, user);
 
     const token = this.authService.generateToken({
       sub: user.id,
@@ -473,6 +557,7 @@ export class AuthController {
       'sign in with the same credentials to continue.',
   })
   async register(@Req() req: any, @Body() dto: RegisterDto) {
+    await this.turnstile?.assertHuman(dto.turnstileToken, req?.ip);
     const isCloud = this.configService.get<string>('DEPLOYMENT_MODE') === 'cloud';
     const userCount = await this.usersService.count();
 
@@ -483,6 +568,14 @@ export class AuthController {
         'Registration is disabled. Please contact an administrator for an invitation.',
       );
     }
+
+    // A throwaway inbox buys a fresh trial every week on Cloud (the licence
+    // site grants one per address). Refused on the domain alone, before the
+    // address is looked up, so the answer says nothing about existing
+    // accounts; the same for a breached password, which depends on the
+    // password alone.
+    this.assertNotDisposable(dto.email, isCloud);
+    await this.passwordBreach?.assertNotBreached(dto.password);
 
     if (isCloud) return this.registerCloud(req, dto);
 
@@ -538,13 +631,6 @@ export class AuthController {
    * which works only for the account it has just created.
    */
   private async registerCloud(req: any, dto: RegisterDto) {
-    // A throwaway inbox buys a fresh trial every week (the licence site grants
-    // one per address). Refused on the domain alone, before the address is
-    // looked up, so the answer says nothing about existing accounts.
-    if (isDisposableEmail(dto.email)) {
-      throw new BadRequestException(DISPOSABLE_EMAIL_MESSAGE);
-    }
-
     const startedAt = Date.now();
     const existing = await this.usersService.findByEmail(dto.email);
 
@@ -575,6 +661,19 @@ export class AuthController {
       this.noticeExistingAccount(dto.email);
     }
     return answerNoSoonerThan(startedAt, NEUTRAL_REGISTRATION);
+  }
+
+  /**
+   * Refuse a throwaway inbox for a new account when the check is on
+   * (`DISPOSABLE_EMAIL_CHECK`; on by default for Cloud, off for self-hosted).
+   */
+  private assertNotDisposable(email: string, isCloud: boolean): void {
+    if (
+      disposableEmailCheckEnabled(this.configService.get<string>('DISPOSABLE_EMAIL_CHECK'), isCloud) &&
+      isDisposableEmail(email)
+    ) {
+      throw new BadRequestException(DISPOSABLE_EMAIL_MESSAGE);
+    }
   }
 
   /** Create the user, their membership and default MCP server; a new organization unless one is given. */
@@ -620,45 +719,107 @@ export class AuthController {
       .catch((err) => this.logger.warn(`Existing-account notice failed: ${err?.message ?? err}`));
   }
 
+  // ── Sign-out ────────────────────────────────────────────────────────────────
+
+  @Post('logout')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Sign out this session',
+    description:
+      'Ends the dashboard session that makes the call: from now on its token is refused by the API and by /mcp, ' +
+      'even before it expires. Other sessions, connected AI apps and API keys are not affected. ' +
+      'A dashboard sign-in only; an API key gets 401.',
+  })
+  async logout(@Req() req: any) {
+    const payload = this.bearerPayload(req);
+    if (payload?.jti && payload.exp) {
+      const now = new Date();
+      await this.prisma.revokedDashboardToken.upsert({
+        where: { jti: payload.jti },
+        create: { jti: payload.jti, userId: req.user.sub, expiresAt: new Date(payload.exp * 1000) },
+        update: {},
+      });
+      // A row is only needed until its token would have expired anyway.
+      await this.prisma.revokedDashboardToken
+        .deleteMany({ where: { expiresAt: { lt: now } } })
+        .catch(() => undefined);
+    }
+    // A token issued before tokens carried an id cannot be ended alone; it
+    // expires within 24 hours.
+    return { message: 'Signed out' };
+  }
+
+  @Post('logout-all')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Sign out of all devices',
+    description:
+      'Ends every dashboard session of your account, this one included, and every AI app connection signed in ' +
+      'with it (Claude, ChatGPT and other OAuth clients must sign in again). API keys keep working; revoke them ' +
+      'under API keys. The same cutover a password change applies. A dashboard sign-in only; an API key gets 401.',
+  })
+  async logoutAll(@Req() req: any) {
+    const userId = req.user.sub;
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { sessionsValidFrom: new Date() },
+    });
+    // The cutover compares whole seconds, so also end this token by its id.
+    const payload = this.bearerPayload(req);
+    if (payload?.jti && payload.exp) {
+      await this.prisma.revokedDashboardToken
+        .upsert({
+          where: { jti: payload.jti },
+          create: { jti: payload.jti, userId, expiresAt: new Date(payload.exp * 1000) },
+          update: {},
+        })
+        .catch(() => undefined);
+    }
+    await this.securityEvents.log({
+      event: SecurityEvents.SESSIONS_REVOKED,
+      actorType: 'USER',
+      actorUserId: userId,
+      targetUserId: userId,
+      organizationId: req.user.organizationId ?? null,
+      metadata: { reason: 'sign_out_everywhere' },
+      ip: req.ip,
+      userAgent: req.headers?.['user-agent'],
+    });
+    return { message: 'Signed out of all devices' };
+  }
+
+  /** The verified claims of the request's bearer token (already accepted by the guard). */
+  private bearerPayload(req: any): { jti?: string; exp?: number } | null {
+    const header: string | undefined = req?.headers?.authorization;
+    if (!header?.startsWith('Bearer ')) return null;
+    try {
+      return this.authService.verifyToken(header.slice(7).trim());
+    } catch {
+      return null;
+    }
+  }
+
   // ── Email Verification ───────────────────────────────────────────────────────
 
   @Post('verify-email')
   @UseGuards(AuthGuard('jwt'))
+  // Same cap as the authorization page's code form (POST /auth/verify-email);
+  // both count wrong codes against the same account (EmailVerificationService).
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify email with 6-digit code' })
   async verifyEmail(@Req() req: any, @Body() dto: VerifyEmailDto) {
     const userId = req.user.sub;
 
-    const record = await this.prisma.emailVerificationToken.findFirst({
-      where: {
-        userId,
-        code: dto.code,
-        usedAt: null,
-        expiresAt: { gt: new Date() },
-      },
-    });
-
-    if (!record) {
+    if (!(await this.verification.verifyCode(userId, dto.code))) {
       throw new BadRequestException('Invalid or expired verification code');
     }
-
-    // Mark token as used
-    await this.prisma.emailVerificationToken.update({
-      where: { id: record.id },
-      data: { usedAt: new Date() },
-    });
-
-    // Mark user as verified
-    await this.usersService.update(userId, { emailVerified: true });
-
-    // Cloud: deterministically ensure the workspace has a trial before any
-    // license gate evaluates (best-effort; never blocks verification).
-    await this.ensureCloudTrial(userId);
-
-    // Cloud, ChatGPT Ads sign-ups only: report the verified sign-up (in the
-    // background; never blocks verification).
-    void this.adsSignup?.onEmailVerified(userId);
 
     return { message: 'Email verified successfully', emailVerified: true };
   }
@@ -681,45 +842,12 @@ export class AuthController {
       where: { id: record.id },
       data: { usedAt: new Date() },
     });
-    await this.usersService.update(record.userId, { emailVerified: true });
-
-    // Cloud: ensure a trial exists before the user lands back in the app.
-    await this.ensureCloudTrial(record.userId);
-    void this.adsSignup?.onEmailVerified(record.userId);
+    // Cloud: also ensures a trial exists before the user lands back in the app.
+    await this.verification.markVerified(record.userId);
 
     // Redirect to frontend
     const frontendUrl = this.getFrontendUrl(req);
     return res.redirect(`${frontendUrl}/login?emailVerified=true`);
-  }
-
-  /**
-   * Cloud only: make sure a freshly-verified user's workspace has a trial
-   * license, idempotently and best-effort. This removes the client-side race
-   * where a failed trial activation in the login flow dropped the user onto the
-   * "no-license" wall instead of onboarding. Never throws — verification must
-   * succeed regardless; the login flow + LicenseWall "Start trial" CTA remain
-   * as fallbacks.
-   */
-  private async ensureCloudTrial(userId: string): Promise<void> {
-    const isCloud = this.configService.get<string>('DEPLOYMENT_MODE') === 'cloud';
-    if (!isCloud) return;
-    try {
-      const user = await this.usersService.findById(userId);
-      if (!user?.organizationId) return;
-      // Idempotent: skip if this org already has any license (trial or paid).
-      const existing = await this.prisma.license.findFirst({
-        where: { organizationId: user.organizationId },
-      });
-      if (existing) return;
-      await this.licenseService.requestTrialLicense(
-        user.email,
-        user.name || user.email,
-        user.organizationId,
-      );
-      this.logger.log(`Cloud trial activated for org ${user.organizationId} on email verification.`);
-    } catch (err: any) {
-      this.logger.warn(`Cloud trial activation on verify failed for user ${userId}: ${err.message}`);
-    }
   }
 
   @Post('resend-verification')
@@ -738,11 +866,8 @@ export class AuthController {
     }
 
     // Rate limit: max 5 tokens in the last hour
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-    const recentCount = await this.prisma.emailVerificationToken.count({
-      where: { userId, createdAt: { gt: oneHourAgo } },
-    });
-    if (recentCount >= 5) {
+    const recentCount = await this.verification.codesSentWithin(userId, 60 * 60 * 1000);
+    if (recentCount >= MAX_CODES_PER_HOUR) {
       throw new BadRequestException('Too many verification attempts. Please try again later.');
     }
 
@@ -782,6 +907,8 @@ export class AuthController {
     // Refused here too, not only on acceptance, so the admin learns it before
     // the invitee does.
     await this.edition.assertSeatAvailable(existing?.id);
+    // Cloud: the plan's user cap (PLAN_CAPS_ENFORCE).
+    await this.licenseGuard?.checkCanAddMember(req.user.organizationId);
 
     // Reuse an existing pending invitation instead of rejecting: throwing a
     // 409 here left admins stuck with no way to get the link after a failed
@@ -800,9 +927,10 @@ export class AuthController {
     });
     const existingInvite = pendingInvites.find((i) => sameEmail(i.email, inviteEmail)) ?? null;
 
-    const inviteToken = existingInvite
-      ? existingInvite.token
-      : crypto.randomBytes(32).toString('hex');
+    // Only the token's hash is stored, so a pending invitation's link cannot
+    // be read back: inviting again issues a new link, and the earlier one
+    // stops working. The admin sees the link once, in this response.
+    const inviteToken = newInviteToken();
 
     // `mcpRoleIds` supersedes the single `mcpRoleId`; accept either so an older
     // frontend bundle keeps working.
@@ -810,12 +938,31 @@ export class AuthController {
       ...new Set(dto.mcpRoleIds ?? (dto.mcpRoleId ? [dto.mcpRoleId] : [])),
     ];
 
-    if (!existingInvite) {
+    if (existingInvite) {
+      // Inviting the same address again states a role in the mail it sends:
+      // the pending invitation must grant that role, not the one of the first
+      // attempt. An admin who first picked EDITOR and corrected it to VIEWER
+      // otherwise got an EDITOR, with the mail saying VIEWER. The expiry stays;
+      // the link is the new one sent now. `existingInvite` was found inside
+      // this workspace, so its id is this workspace's row. Written every
+      // time: an invitation of the previous release can hold its role in
+      // `mcpRoleId` alone, which an empty list must clear too.
+      await this.prisma.invitationToken.update({
+        where: { id: existingInvite.id },
+        data: {
+          token: hashInviteToken(inviteToken),
+          role: dto.role,
+          mcpRoleId: invitedMcpRoleIds[0] ?? null,
+          mcpRoleIds: invitedMcpRoleIds,
+          invitedBy: req.user.sub,
+        },
+      });
+    } else {
       const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000); // 48 hours
       await this.prisma.invitationToken.create({
         data: {
           email: inviteEmail,
-          token: inviteToken,
+          token: hashInviteToken(inviteToken),
           role: dto.role,
           mcpRoleId: invitedMcpRoleIds[0] ?? null,
           mcpRoleIds: invitedMcpRoleIds,
@@ -862,7 +1009,7 @@ export class AuthController {
     return {
       message: emailResult.sent
         ? existingInvite
-          ? `${created} for ${inviteEmail} — the email was re-sent.`
+          ? `${created} for ${inviteEmail} — a new link was sent; the earlier one no longer works.`
           : `Invitation sent to ${inviteEmail}`
         : `${created} for ${inviteEmail}, but the email could not be sent. Share the link manually.`,
       inviteUrl,
@@ -876,9 +1023,7 @@ export class AuthController {
   async verifyInvite(@Query('token') token: string) {
     if (!token) throw new BadRequestException('Token is required');
 
-    const invite = await this.prisma.invitationToken.findUnique({
-      where: { token },
-    });
+    const invite = await findInvitationByToken(this.prisma, token);
 
     if (!invite) throw new BadRequestException('Invalid invitation token');
     if (invite.usedAt) throw new BadRequestException('This invitation has already been used');
@@ -902,11 +1047,12 @@ export class AuthController {
   }
 
   @Post('accept-invite')
+  // The password branch checks an existing account's password: the same cap
+  // as POST /api/auth/login.
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Accept an invitation and create account' })
   async acceptInvite(@Req() req: any, @Body() dto: AcceptInviteDto) {
-    const invite = await this.prisma.invitationToken.findUnique({
-      where: { token: dto.token },
-    });
+    const invite = await findInvitationByToken(this.prisma, dto.token);
 
     if (!invite) throw new BadRequestException('Invalid invitation token');
     if (invite.usedAt) throw new BadRequestException('This invitation has already been used');
@@ -914,8 +1060,11 @@ export class AuthController {
 
     // Check if email already registered
     const existing = await this.usersService.findByEmail(invite.email);
+    const isCloud = this.configService.get<string>('DEPLOYMENT_MODE') === 'cloud';
 
     let user: any;
+    /** A Cloud account created just now: it still has to enter its email code. */
+    let newAccountUnverified = false;
     if (existing) {
       // SECURITY: an invitation link is not proof that the holder controls the
       // invited address. Before attaching an *existing* account to the new org
@@ -924,23 +1073,42 @@ export class AuthController {
       // its current password. Otherwise anyone who can create an invite (every
       // workspace admin, i.e. every signed-up user) could take over an
       // arbitrary account by inviting it and accepting the invite themselves.
-      const sessionEmail = this.sessionEmailFromRequest(req);
-      const provenBySession = sameEmail(sessionEmail, invite.email);
+      const session = await this.sessionUserFromRequest(req);
+      const provenBySession = session?.id === existing.id && sameEmail(session.email, invite.email);
       if (!provenBySession) {
+        // The sign-in attempt limits of the address, as on POST
+        // /api/auth/login: while paused, no password is compared here either.
+        const signIn = this.signInContext(req, 'accept_invite');
+        await this.refuseIfPaused(req, invite.email, signIn, existing);
         if (!existing.passwordHash) {
           throw new UnauthorizedException(
             'This email already has an account that signs in with single sign-on. ' +
               'Sign in first, then open this invitation again to join the workspace.',
           );
         }
+        // The same refusals as POST /api/auth/login, before the password is
+        // compared: an account that may not sign in with a password cannot
+        // prove itself with one here either.
+        if (existing.passwordLoginDisabled) {
+          throw new UnauthorizedException(
+            'Password sign-in is disabled for this account. Use your organization sign-in.',
+          );
+        }
+        if (await this.ssoEnforcement.isPasswordLoginBlocked(existing.id)) {
+          throw new UnauthorizedException(
+            'This workspace requires single sign-on. Use your organization sign-in, or a recovery code if you cannot reach it.',
+          );
+        }
         const ok =
           !!dto.password &&
           (await this.authService.comparePassword(dto.password, existing.passwordHash));
         if (!ok) {
+          await this.signInLimiter?.failed(invite.email, 'wrong_password', signIn, existing);
           throw new UnauthorizedException(
             'Enter the current password for this account to accept the invitation.',
           );
         }
+        await this.signInLimiter?.succeeded(invite.email, signIn, existing);
       }
 
       // Existing user — add to the new organization (multi-org)
@@ -955,6 +1123,7 @@ export class AuthController {
         );
       }
       await this.edition.assertSeatAvailable(existing.id);
+      await this.licenseGuard?.checkCanAddMember(invite.organizationId);
       await this.organizationsService.addMember(existing.id, invite.organizationId, invite.role);
       // Switch their active org to the newly joined one
       user = await this.organizationsService.switchOrg(existing.id, invite.organizationId);
@@ -968,7 +1137,10 @@ export class AuthController {
       if (!dto.name || !dto.name.trim()) {
         throw new BadRequestException('A display name is required.');
       }
+      this.assertNotDisposable(invite.email, isCloud);
+      await this.passwordBreach?.assertNotBreached(dto.password);
       await this.edition.assertSeatAvailable();
+      await this.licenseGuard?.checkCanAddMember(invite.organizationId);
       const passwordHash = await this.authService.hashPassword(dto.password);
       user = await this.usersService.create({
         email: invite.email,
@@ -981,11 +1153,19 @@ export class AuthController {
       // Create organization membership
       await this.organizationsService.addMember(user.id, invite.organizationId, invite.role);
 
-      // Mark email as verified (invited users don't need to verify)
-      await this.usersService.update(user.id, { emailVerified: true });
-
       // Create default MCP server for new user
       await this.mcpServersService.createDefaultForUser(user.id, invite.organizationId);
+
+      if (isCloud) {
+        // Cloud: the account starts unverified, like a password sign-up, and
+        // is sent the usual code; until it is entered the account is limited
+        // as any unverified one.
+        await this.createAndSendVerificationCode(user.id, user.email, req, { sendInBackground: true });
+      } else {
+        // Self-hosted: invited users are trusted as before.
+        await this.usersService.update(user.id, { emailVerified: true });
+      }
+      newAccountUnverified = isCloud;
     }
 
     // Apply the MCP roles the inviting admin chose. This sits OUTSIDE the
@@ -1030,8 +1210,11 @@ export class AuthController {
         name: user.name,
         role: user.role,
         organizationId: invite.organizationId,
-        emailVerified: true,
+        // Cloud: what the account really is, so the page asks a new (or
+        // never verified) account for its email code.
+        emailVerified: !newAccountUnverified && !(isCloud && existing && !existing.emailVerified),
       },
+      ...(newAccountUnverified && { verificationRequired: true }),
     };
   }
 
@@ -1042,10 +1225,18 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Request password reset email' })
   async forgotPassword(@Req() req: any, @Body() dto: ForgotPasswordDto) {
+    // Refused on the token alone, before the address is looked at.
+    await this.turnstile?.assertHuman(dto.turnstileToken, req?.ip);
     // The same answer, no sooner than the same floor, whether or not the
     // address has an account; the email is sent after the answer, so a slow
     // mail server does not give an existing account away either.
     const startedAt = Date.now();
+    // At most RESET_MAILS_PER_HOUR reset emails per address an hour: over it,
+    // the same answer, and no new link is made or sent.
+    if (this.signInLimiter && !(await this.signInLimiter.resetMailAllowed(dto.email))) {
+      this.logger.warn(`Password reset email limit reached for ${maskEmail(dto.email)}`);
+      return answerNoSoonerThan(startedAt, NEUTRAL_PASSWORD_RESET);
+    }
     const user = await this.usersService.findByEmail(dto.email);
     if (!user) {
       return answerNoSoonerThan(startedAt, NEUTRAL_PASSWORD_RESET);
@@ -1115,15 +1306,21 @@ export class AuthController {
       throw new BadRequestException('This reset link has expired');
     }
 
+    // Refused before the token is used, so the link still works for another try.
+    await this.passwordBreach?.assertNotBreached(dto.newPassword);
+
     // Update the password AND revoke every session issued before now. A reset
     // is the classic "someone else may be in my account" moment: leaving old
     // tokens valid would let an attacker keep a live session for up to 24h
     // (longer on an MCP refresh token) after the victim locks them out.
     const newHash = await this.authService.hashPassword(dto.newPassword);
-    await this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id: resetRecord.userId },
       data: { passwordHash: newHash, sessionsValidFrom: new Date() },
     });
+    // The owner proved the mailbox: the address's sign-in count starts again
+    // and any pause ends.
+    if (updated?.email) await this.signInLimiter?.clear(updated.email);
 
     // Mark token as used
     await this.prisma.passwordResetToken.update({

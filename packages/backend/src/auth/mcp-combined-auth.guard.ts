@@ -1,10 +1,11 @@
 import { Injectable, CanActivate, ExecutionContext, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { AuthService, isTokenRevoked } from './auth.service';
+import { AuthService, isDashboardToken, isMcpAccessToken, isTokenRevoked } from './auth.service';
 import { McpApiKeysService } from '../roles/mcp-api-keys.service';
 import { PrismaService } from '../common/prisma.service';
 import { resolveUserIdFromTokenPayload } from './resolve-user-id.util';
 import { presentedMcpApiKey } from './mcp-api-key.util';
+import { mcpWwwAuthenticate } from './mcp-www-authenticate.util';
 
 /**
  * Combined auth guard for per-server MCP endpoints (/mcp/:serverId).
@@ -78,6 +79,7 @@ export class McpCombinedAuthGuard implements CanActivate {
           mcpServerId: user.mcpServerId,
           authMethod: 'mcp_api_key',
           apiKeyName: user.apiKeyName,
+          supportKeyId: user.supportKeyId,
         };
         return true;
       }
@@ -103,6 +105,14 @@ export class McpCombinedAuthGuard implements CanActivate {
       // JWT token (OAuth or legacy JWT)
       try {
         const payload = this.authService.verifyToken(token) as any;
+        // Only two kinds of JWT are bearer credentials here: an access token
+        // of the MCP authorization server and a dashboard token. Its refresh
+        // tokens and anything else signed with the same secret count as no
+        // valid token.
+        const dashboardToken = isDashboardToken(payload);
+        if (!dashboardToken && !isMcpAccessToken(payload)) {
+          throw new Error('not an access token');
+        }
         // App JWTs carry `organizationId` in their claims. OAuth access tokens
         // issued by the MCP OAuth flow only carry `sub` + `user_data` (no org).
         // Resolve the organization from the user record so the per-server
@@ -133,6 +143,11 @@ export class McpCombinedAuthGuard implements CanActivate {
                 email: true,
                 role: true,
                 sessionsValidFrom: true,
+                // A dashboard token signed out on its own (POST /api/auth/logout).
+                revokedDashboardTokens:
+                  dashboardToken && typeof payload.jti === 'string'
+                    ? { where: { jti: payload.jti }, select: { jti: true }, take: 1 }
+                    : false,
               },
             })
           : null;
@@ -145,7 +160,11 @@ export class McpCombinedAuthGuard implements CanActivate {
           return this.deny(req, res, reqPath);
         }
 
-        if (dbUser && isTokenRevoked(payload, dbUser.sessionsValidFrom)) {
+        if (
+          dbUser &&
+          (isTokenRevoked(payload, dbUser.sessionsValidFrom) ||
+            (dbUser.revokedDashboardTokens?.length ?? 0) > 0)
+        ) {
           this.logger.warn(
             `Rejected revoked token for user ${dbUser.id} on ${reqPath}`,
           );
@@ -199,31 +218,13 @@ export class McpCombinedAuthGuard implements CanActivate {
    * pointing at the protected-resource metadata document.
    */
   private deny(req: any, res: any, reqPath: string): boolean {
-    const proto =
-      (req.headers['x-forwarded-proto'] as string) ||
-      (req.secure ? 'https' : 'http');
-    const host =
-      (req.headers['x-forwarded-host'] as string) || req.headers.host;
-    const baseUrl = host ? `${proto}://${host}` : (this.configService.get<string>('SERVER_URL') || 'http://localhost:4000');
-    // RFC 9728: the protected-resource metadata URL appends the resource path
-    // (/mcp or /mcp/<serverId>) to the well-known prefix, so each resource
-    // advertises its own metadata. Falls back to the root document.
-    const resourceMetadataUrl = reqPath.startsWith('/mcp')
-      ? `${baseUrl}/.well-known/oauth-protected-resource${reqPath}`
-      : `${baseUrl}/.well-known/oauth-protected-resource`;
-
-    // RFC 6750 §3.1: `error="invalid_token"` tells the client its token is
-    // expired or revoked and it must re-authorize, rather than retry. A request
-    // that carried no token at all gets no error code — the RFC says so, and a
-    // client's first unauthenticated probe should not be told its token is bad.
-    const presentedToken = (req.headers['authorization'] as string | undefined)
-      ?.toLowerCase()
-      .startsWith('bearer ');
-    const errorAttr = presentedToken ? 'error="invalid_token", ' : '';
-
     res.setHeader(
       'WWW-Authenticate',
-      `Bearer realm="AnythingMCP MCP Server", ${errorAttr}resource_metadata="${resourceMetadataUrl}"`,
+      mcpWwwAuthenticate(
+        req,
+        reqPath,
+        this.configService.get<string>('SERVER_URL') || 'http://localhost:4000',
+      ),
     );
     res.status(401).json({
       jsonrpc: '2.0',

@@ -1,6 +1,10 @@
 import { getAdapter } from '../adapters/catalog';
 import { isMachineGrant } from './oauth-grant.util';
+import { userVariableNames } from './user-credential.util';
 import { shopeeNeedsAuthorization } from './engines/shopee-token.service';
+import { tiktokShopMissingAppVars, tiktokShopNeedsAuthorization } from './engines/tiktok-shop-token.service';
+import { iopNeedsAuthorization } from './engines/iop-token.service';
+import { sheinNeedsAuthorization } from './engines/shein-token.service';
 import { interpolateDeep, interpolateString } from '../common/env-interpolation.util';
 import { CALLER_CONTEXT_PREFIX } from '../common/caller-context.util';
 import {
@@ -71,11 +75,12 @@ function parseAuthConfig(value: unknown): Record<string, unknown> {
 
 function asStringMap(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object') return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
-  }
-  return out;
+  // Own properties only: a "__proto__" key stays a plain entry.
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined && v !== null && String(v) !== '')
+      .map(([k, v]) => [k, String(v)]),
+  );
 }
 
 function hasRealValue(value: unknown): boolean {
@@ -124,12 +129,23 @@ function resolvableEnvVars(input: SetupStatusInput): Record<string, string> {
   const raw = input.envVars;
   const slug = (input.config as { adapterSlug?: unknown } | null)?.adapterSlug;
   const optional = typeof slug === 'string' ? getAdapter(slug)?.optionalEnvVars : undefined;
-  if (!optional?.length || !raw || typeof raw !== 'object') return values;
-  for (const name of optional) {
-    if (!(name in values) && (raw as Record<string, unknown>)[name] === '') values[name] = '';
+  if (optional?.length && raw && typeof raw === 'object') {
+    for (const name of optional) {
+      if (!(name in values) && (raw as Record<string, unknown>)[name] === '') values[name] = '';
+    }
+  }
+  // A variable every user enters for themselves (config.userVariables) is
+  // empty on the connector on purpose: each call checks the caller's own
+  // value instead. It must not hold the connector back as "still empty", or
+  // its tools would never be listed and nobody could be told to connect.
+  if (input.credentialScope === undefined || input.credentialScope === 'USER') {
+    for (const name of userVariableNames(input.config)) values[name] = PER_USER_VALUE;
   }
   return values;
 }
+
+/** Stands in for a per-user variable when only the connector's readiness is computed. Never sent. */
+const PER_USER_VALUE = 'per-user';
 
 export function computeSetupState(input: SetupStatusInput): SetupState {
   const envVars = resolvableEnvVars(input);
@@ -154,6 +170,9 @@ export function computeSetupState(input: SetupStatusInput): SetupState {
         authConfig: checkedAuth,
       }),
       ...missingToolVariables(input, envVars),
+      // A TikTok Shop connector leaves its app variables empty to use the
+      // server's app; on a server without one they are still to fill in.
+      ...tiktokShopMissingAppVars(input.authType, authConfig),
     ]),
   ]
     .filter((name) => !name.startsWith(CALLER_CONTEXT_PREFIX))
@@ -171,6 +190,20 @@ export function computeSetupState(input: SetupStatusInput): SetupState {
   // A Shopee shop (HMAC with tokenProvider "shopee") is authorized from the
   // connector page too. False for every other connector.
   if (shopeeNeedsAuthorization(input.authType, authConfig)) {
+    return { status: 'needs_authorization', missing: [] };
+  }
+  // Same for a TikTok Shop shop (HMAC with tokenProvider "tiktok-shop").
+  if (tiktokShopNeedsAuthorization(input.authType, authConfig)) {
+    return { status: 'needs_authorization', missing: [] };
+  }
+  // And for a seller at an IOP gateway (HMAC with tokenProvider "iop":
+  // Lazada, Miravia, AliExpress seller).
+  if (iopNeedsAuthorization(input.authType, authConfig)) {
+    return { status: 'needs_authorization', missing: [] };
+  }
+  // And for a SHEIN shop (HMAC with tokenProvider "shein"): no stored
+  // openKeyId and secretKey yet.
+  if (sheinNeedsAuthorization(input.authType, authConfig)) {
     return { status: 'needs_authorization', missing: [] };
   }
   return { status: 'ready', missing: [] };

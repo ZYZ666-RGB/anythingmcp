@@ -34,6 +34,7 @@ export class EmailVerifiedGuard implements CanActivate {
     '/api/auth/verify-email-link',
     '/api/auth/resend-verification',
     '/api/auth/logout',
+    '/api/auth/logout-all',
     '/api/auth/login',
     '/api/auth/register',
     '/api/auth/forgot-password',
@@ -44,6 +45,9 @@ export class EmailVerifiedGuard implements CanActivate {
     '/api/auth/social/exchange',
     // Unverified users must reach support (e.g. the code never arrived).
     '/api/support/widget',
+    // The no-login reactivation page: the link token is its only credential,
+    // so a session the browser happens to send must not matter.
+    '/api/license/reactivate/',
     '/health',
   ];
 

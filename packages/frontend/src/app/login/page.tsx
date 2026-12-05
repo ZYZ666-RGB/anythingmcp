@@ -1,13 +1,13 @@
 'use client';
 
-import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { Suspense, useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useTranslations } from 'next-intl';
-import { ApiError, auth, license, recentSignIn, server, social, sso, type SocialProviderButton, type SsoProviderButton, recoveryCodes as recoveryApi } from '@/lib/api';
+import { ApiError, auth, license, recentSignIn, server, social, sso, users, type SocialProviderButton, type SsoProviderButton, recoveryCodes as recoveryApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { useToast } from '@/components/toast';
-import { buildEnterpriseContactUrl } from '@/lib/marketing';
+import { buildEnterpriseContactUrl, directoryListingsFor } from '@/lib/marketing';
 import { LogoIcon } from '@/components/logo-icon';
 import { LanguageSwitcher } from '@/components/language-switcher';
 import { ProviderMark } from '@/components/provider-mark';
@@ -20,8 +20,12 @@ import { safeRedirect } from '@/lib/safe-redirect';
 import { startTrialPath } from '@/lib/checkout-source';
 import { captureSignupAttribution, clearSignupAttribution, getSignupAttribution } from '@/lib/attribution';
 import { pushSignUpVerified } from '@/lib/conversion';
+import { signUpClientName } from '@/lib/pending-authorization';
+import { takeInviteEmailCodeSession } from '@/lib/invite-email-code';
+import { useTurnstile } from '@/lib/use-turnstile';
 import {
   cardTrialEligible,
+  clearAuthorizationReturn,
   parsePlanIntent,
   purchaseDestination,
   readCardTrialPrompt,
@@ -80,7 +84,17 @@ function LoginForm() {
   const [storedUser, setStoredUser] = useState<any>(null);
   const [resendMessage, setResendMessage] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
+  // "I opened the link in the email" is being checked.
+  const [checkingLink, setCheckingLink] = useState(false);
+  // Cloud: the code step was reached from an accepted invitation. The
+  // account joins an existing workspace, so no trial step follows.
+  const [joinedByInvite, setJoinedByInvite] = useState(false);
   const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  // Cloudflare Turnstile, only when the server has it on (server info).
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const turnstile = useTurnstile(turnstileSiteKey);
+  // No account exists yet: this sign-up is the instance's first-user setup.
+  const [firstUserSetup, setFirstUserSetup] = useState(false);
   const [isCloudMode, setIsCloudMode] = useState(false);
   const [infoLoaded, setInfoLoaded] = useState(false);
   const [trialDaysLeft, setTrialDaysLeft] = useState(0);
@@ -120,15 +134,23 @@ function LoginForm() {
   // account first. Not a Next route, so it needs a full navigation.
   const returningToAuthorization = redirectTo.startsWith('/auth/');
   // The AI client being connected, as the authorization page recognised it:
-  // 'claude', 'chatgpt', 'muse' or 'other'. The Claude Directory badge is left
-  // out for ChatGPT and Muse only, as on the authorization page.
-  const clientParam = searchParams.get('client');
-  const showDirectoryBadge = clientParam !== 'chatgpt' && clientParam !== 'muse';
+  // 'claude', 'chatgpt', 'muse' or 'other'. It picks the directory badges as
+  // the authorization page does: Claude's listing for Claude, ChatGPT's for
+  // ChatGPT, none for Muse, both for anyone else (or no client at all).
+  const directoryListings = directoryListingsFor(searchParams.get('client'));
+  // The same client by name, for "finish connecting Claude"; null for a
+  // client the page does not know, which reads "your AI assistant".
+  const authorizationClient = signUpClientName(searchParams.get('client'));
   const goTo = (target: string) => {
-    if (target.startsWith('/auth/')) window.location.assign(target);
-    else router.push(target);
+    if (target.startsWith('/auth/')) {
+      // The way back is being followed: a return kept for the card-trial
+      // detour must not send anyone there a second time.
+      clearAuthorizationReturn();
+      window.location.assign(target);
+    } else router.push(target);
   };
   const emailVerifiedParam = searchParams.get('emailVerified');
+  const verifyParam = searchParams.get('verify');
   const modeParam = searchParams.get('mode'); // 'register' or 'login'
   const ssoCode = searchParams.get('sso');
   const socialCode = searchParams.get('social');
@@ -159,10 +181,12 @@ function LoginForm() {
   useEffect(() => {
     server.info().then((info) => {
       setRegistrationEnabled(info.registrationEnabled);
+      setTurnstileSiteKey(info.turnstileSiteKey ?? null);
       setIsCloudMode(info.deploymentMode === 'cloud');
       // Empty in cloud by design — see the comment on the backend endpoint.
       setSsoProviders(info.ssoProviders ?? []);
       setSocialProviders(info.socialProviders ?? []);
+      setFirstUserSetup(!info.hasUsers);
       if (!info.hasUsers) {
         setIsRegister(true);
       } else if (modeParam === 'register' && info.registrationEnabled) {
@@ -312,6 +336,23 @@ function LoginForm() {
     }
   };
 
+  // `?verify=invite`: the accept-invite page created a Cloud account that
+  // still has to enter its email code. Its session was handed over in this
+  // tab; the code step below is the one a password sign-up uses.
+  const inviteHandoverRead = useRef(false);
+  useEffect(() => {
+    if (verifyParam !== 'invite' || inviteHandoverRead.current) return;
+    inviteHandoverRead.current = true;
+    const handedOver = takeInviteEmailCodeSession();
+    if (!handedOver) return;
+    setAuthToken(handedOver.accessToken);
+    setStoredUser(handedOver.user);
+    setUserEmail(handedOver.user.email);
+    setJoinedByInvite(true);
+    setResendCooldown(60);
+    setSetupStep('verify-email');
+  }, [verifyParam]);
+
   // Surface a failure the SSO callback redirected back with.
   useEffect(() => {
     if (errorParam) setError(errorParam);
@@ -340,6 +381,7 @@ function LoginForm() {
           return;
         }
         login(result.accessToken, result.user);
+        if (returningToAuthorization) clearAuthorizationReturn();
         router.replace(redirectTo);
       } catch (err: any) {
         setError(err.message || t('errors.signInFailed'));
@@ -503,16 +545,18 @@ function LoginForm() {
         // Captured on mount too; again here in case the form beat that.
         if (isCloudMode) captureSignupAttribution();
         const attribution = isCloudMode ? getSignupAttribution() : undefined;
+        const turnstileToken = await turnstile.getToken();
         let regResult: Awaited<ReturnType<typeof auth.register>>;
         try {
-          regResult = await auth.register(email, password, name, acceptTerms, attribution);
+          regResult = await auth.register(email, password, name, acceptTerms, attribution, turnstileToken);
         } catch (err) {
           // Attribution must never cost a sign-up: should the backend refuse
           // it (a key it does not know yet), sign up without it.
           if (!attribution || !(err instanceof ApiError) || err.status !== 400 || !JSON.stringify(err.body).includes('attribution')) {
             throw err;
           }
-          regResult = await auth.register(email, password, name, acceptTerms);
+          // Refused by validation, so the Turnstile token was not used yet.
+          regResult = await auth.register(email, password, name, acceptTerms, undefined, turnstileToken);
         }
         clearSignupAttribution();
         if (regResult.accessToken) {
@@ -523,7 +567,8 @@ function LoginForm() {
           // account. Signing in with what was just entered works only for the
           // account just created; otherwise the email says what to do.
           try {
-            const loginResult = await auth.login(email, password);
+            // A Turnstile token is good for one check: a fresh one for the sign-in.
+            const loginResult = await auth.login(email, password, await turnstile.getToken());
             result = loginResult;
             needsLicenseSetup = !!loginResult.needsLicenseSetup;
             // A verified account can only be one that existed before this
@@ -547,7 +592,7 @@ function LoginForm() {
       } else if (recoveryMode) {
         result = await recoveryApi.login(email, recoveryCode);
       } else {
-        const loginResult = await auth.login(email, password);
+        const loginResult = await auth.login(email, password, await turnstile.getToken());
         result = loginResult;
         needsLicenseSetup = !!loginResult.needsLicenseSetup;
       }
@@ -560,6 +605,44 @@ function LoginForm() {
     }
   };
 
+  /**
+   * The address is verified, by the code or by the link in the email: sign in
+   * and go on to the trial, the licence step or the destination.
+   */
+  const continueVerified = async () => {
+    const verifiedUser = { ...storedUser, emailVerified: true };
+    login(authToken, verifiedUser);
+
+    if (joinedByInvite) {
+      // The workspace the invitation was for already has its plan.
+      goTo(redirectTo);
+      return;
+    }
+
+    if (isCloudMode && returningToAuthorization) {
+      // Verification already created the trial; the user is in the middle
+      // of connecting an AI client, so take them straight back to approve.
+      // No card-trial offer here: put before Approve it halved the share of
+      // directory sign-ups that connected Claude (3 Oct 2026).
+      goTo(redirectTo);
+    } else if (isCloudMode) {
+      // Cloud mode: auto-activate trial
+      try {
+        const trialResult = await license.activateTrial(authToken);
+        if (offerCardTrial(storedUser, trialResult)) return;
+        setTrialDaysLeft(trialResult.trialDaysLeft);
+        setSetupStep('trial-activated');
+      } catch {
+        // Trial may already exist (e.g. returning user) — go to dashboard
+        goTo(redirectTo);
+      }
+    } else if (isFirstUserFlag) {
+      setSetupStep('license-choice');
+    } else {
+      goTo(redirectTo);
+    }
+  };
+
   const handleVerifyCode = async () => {
     setError('');
     setResendMessage('');
@@ -569,35 +652,40 @@ function LoginForm() {
       // The Google Ads conversion (cloud only; a no-op without GTM).
       pushSignUpVerified(String(storedUser?.id ?? 'code'), 'code');
       // Email verified — now log in and proceed
-      const verifiedUser = { ...storedUser, emailVerified: true };
-      login(authToken, verifiedUser);
-
-      if (isCloudMode && returningToAuthorization) {
-        // Verification already created the trial; the user is in the middle
-        // of connecting an AI client, so take them straight back to approve.
-        // No card-trial offer here: put before Approve it halved the share of
-        // directory sign-ups that connected Claude (3 Oct 2026).
-        goTo(redirectTo);
-      } else if (isCloudMode) {
-        // Cloud mode: auto-activate trial
-        try {
-          const trialResult = await license.activateTrial(authToken);
-          if (offerCardTrial(storedUser, trialResult)) return;
-          setTrialDaysLeft(trialResult.trialDaysLeft);
-          setSetupStep('trial-activated');
-        } catch (trialErr: any) {
-          // Trial may already exist (e.g. returning user) — go to dashboard
-          goTo(redirectTo);
-        }
-      } else if (isFirstUserFlag) {
-        setSetupStep('license-choice');
-      } else {
-        goTo(redirectTo);
-      }
+      await continueVerified();
     } catch (err: any) {
       setError(err.message || tVerify('errors.invalid'));
     } finally {
       setLoading(false);
+    }
+  };
+
+  /**
+   * "I opened the link in the email": the link verifies the address without
+   * this page hearing of it (it may have been opened on a phone, or in
+   * another tab), and the code is then no longer needed. Asks the account
+   * whether it is verified now, and goes on exactly as after a right code.
+   * The conversion is not reported here: the page the link opened did that.
+   */
+  const handleOpenedLink = async () => {
+    setError('');
+    setResendMessage('');
+    setCheckingLink(true);
+    try {
+      const me = await users.me(authToken);
+      if (me?.emailVerified === true) {
+        await continueVerified();
+        return;
+      }
+      setError(tVerify('notVerifiedYet'));
+    } catch (err) {
+      // Cloud answers every request of an unverified account with 403 (the
+      // verification endpoints aside), so that is "not yet", not a failure.
+      setError(
+        err instanceof ApiError && err.status === 403 ? tVerify('notVerifiedYet') : tVerify('errors.checkFailed'),
+      );
+    } finally {
+      setCheckingLink(false);
     }
   };
 
@@ -607,18 +695,24 @@ function LoginForm() {
     return () => clearTimeout(timer);
   }, [resendCooldown]);
 
-  const handleResendCode = useCallback(async () => {
+  const handleResendCode = async () => {
     if (resendCooldown > 0) return;
     setError('');
     setResendMessage('');
     try {
-      await auth.resendVerification(authToken);
+      const result = await auth.resendVerification(authToken);
+      // "Email is already verified": the link in the email was opened
+      // meanwhile, so no code was sent and none is needed.
+      if (/already verified/i.test(result?.message ?? '')) {
+        await continueVerified();
+        return;
+      }
       setResendMessage(tVerify('resent'));
       setResendCooldown(60);
     } catch (err: any) {
       setError(err.message || tVerify('errors.resendFailed'));
     }
-  }, [resendCooldown, authToken, tVerify]);
+  };
 
   const handlePersonalUse = async () => {
     setError('');
@@ -696,7 +790,14 @@ function LoginForm() {
 
           {resendMessage && <div className={alertSuccess}>{resendMessage}</div>}
 
-          <div className="space-y-4">
+          {/* A form, so Enter in the code field verifies like the button does. */}
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!loading && verificationCode.length === 6) void handleVerifyCode();
+            }}
+          >
             <div>
               <label className="block text-sm font-medium mb-1 text-[var(--text)]">{tVerify('label')}</label>
               <input
@@ -719,14 +820,27 @@ function LoginForm() {
             </div>
 
             <Button
-              onClick={handleVerifyCode}
+              type="submit"
               disabled={loading || verificationCode.length !== 6}
               className="w-full"
               size="lg"
             >
               {loading ? tVerify('verifying') : tVerify('submit')}
             </Button>
-          </div>
+          </form>
+
+          {/* The link in the same email verifies the address too, often on
+              another device: then this page only needs to be told. */}
+          <Button
+            type="button"
+            variant="secondary"
+            size="lg"
+            className="mt-3 w-full"
+            onClick={handleOpenedLink}
+            disabled={loading || checkingLink}
+          >
+            {checkingLink ? tVerify('checkingLink') : tVerify('openedLink')}
+          </Button>
 
           <p className="text-center text-sm text-[var(--text-2)] mt-4">
             {tVerify('noCode')}{' '}
@@ -1092,6 +1206,19 @@ function LoginForm() {
         </p>
       </div>
 
+      {/* A sign-up opened from an AI client's authorization page: say that
+          the connection is finished right after, so nobody stops here. */}
+      {isRegister && returningToAuthorization && !firstUserSetup && !ssoExchanging && (
+        <p
+          data-testid="authorization-step"
+          className="mb-4 rounded-[9px] bg-[var(--brand-tint)] px-3 py-2.5 text-sm leading-relaxed text-[var(--text-2)]"
+        >
+          {authorizationClient
+            ? tSignUp.rich('authorizationStep', { client: authorizationClient, strong })
+            : tSignUp.rich('authorizationStepGeneric', { strong })}
+        </p>
+      )}
+
       {emailVerifiedParam === 'true' && (
         <div className={alertSuccess}>
           {t('emailVerified')}
@@ -1336,6 +1463,7 @@ function LoginForm() {
           </div>
         )}
 
+        {turnstile.widget}
         <Button type="submit" disabled={loading} className={cn('w-full', cloudSignup && 'h-11 text-[15px] font-semibold')} size="lg">
           {loading
             ? t('loading')
@@ -1396,7 +1524,7 @@ function LoginForm() {
     return (
       <div className="grid w-full lg:min-h-dvh lg:grid-cols-2">
         <div className="flex items-center justify-center px-4 py-6 sm:py-10 lg:px-6 lg:py-12">{formCard}</div>
-        <TrustPanel stats={trustStats} directoryBadge={showDirectoryBadge} />
+        <TrustPanel stats={trustStats} directoryListings={directoryListings} />
       </div>
     );
   }

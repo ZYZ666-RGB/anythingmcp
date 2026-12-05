@@ -22,6 +22,25 @@
 # place by every release that changes it (in place: the bind mount follows the
 # inode, so a rename would leave Caddy reading the old file).
 
+# ── Runtime log (stderr, docker logs) ──────────────────────────────────────
+# Caddy's own warnings and proxy errors (logger http.log.error.*, and
+# http.handlers.reverse_proxy) carry the full request, headers included, and
+# only Authorization/Cookie are redacted by default: X-Api-Key and other
+# credential headers went to docker logs in clear. Same rule as the access log
+# below: no request headers, no query string.
+{
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>uri regexp "\?.*$" "?redacted"
+			}
+		}
+	}
+}
+
 (backend) {
 	@blue vars amcp_colour blue
 	@green vars amcp_colour green
@@ -57,6 +76,43 @@
 	# the release test caught exactly that, one 503 in ~4000 requests.
 	vars amcp_colour {file./config/amcp-colour}
 
+	# ── Access log ─────────────────────────────────────────────────────────
+	# One JSON line per request, so a security incident can be traced back
+	# (who called what, when, with which status). Until 2026-11 nothing was
+	# logged per request: only reverse-proxy errors reached `docker logs`.
+	# Kept small on purpose, the droplet shares its RAM and disk with the app:
+	#   - written to a file in the caddy_data volume, not to stdout, so it
+	#     does not grow the Docker json log or `docker logs` output;
+	#   - rotated at 100 MiB, rotated files gzip-compressed (~12x, ~9 MB
+	#     each), at most 150 kept and none older than 30 days. The first
+	#     estimate (2026-11-25: ~7 req/s, ~400 bytes a line, ~230 MB a day)
+	#     made 40 files look like two weeks; the first 25 hours of the live
+	#     log rotated ~11 files, ~1 GB a day, so 40 files held under four
+	#     days. 150 files cover about two weeks, in at most
+	#     ~100 MB + 150 x ~9 MB, about 1.45 GB on disk;
+	#   - no request or response headers (they carry API keys, bearer tokens,
+	#     service tokens and webhook signatures under many names) and no query
+	#     string (OAuth codes, `?api_key=`); the user agent is appended alone;
+	#   - health checks are not logged (the uptime probe hits them all day).
+	log_skip /health*
+	log_append user_agent {http.request.header.User-Agent}
+	log {
+		output file /data/access-log/access.log {
+			roll_size 100MiB
+			roll_keep 150
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>tls delete
+				resp_headers delete
+				request>uri regexp "\?.*$" "?redacted"
+			}
+		}
+	}
+
 	# Compress the backend's JSON. Next compresses its own pages, the backend
 	# does not, and nothing here did: GET /api/adapters, the catalogue the
 	# connector store loads, went out as 551 KB of raw JSON (Sentry
@@ -71,6 +127,41 @@
 		zstd
 		gzip
 		minimum_length 1024
+	}
+
+	# ── Security headers ───────────────────────────────────────────────────
+	# The backend sets its own through helmet; the frontend (Next.js) set
+	# none. `?` sets a header only when the upstream response has none, so
+	# the backend and the OAuth pages (CSP `frame-ancestors 'none'`) keep
+	# theirs and everything else, the frontend and Caddy's own answers
+	# included, gets these. Nothing on this site is meant to be framed by
+	# another origin: the MCP App upload box is a `ui://` resource the AI app
+	# renders on its own sandbox origin, not a page served here, and its
+	# fallback link opens /upload in a new tab; Stripe Checkout is a redirect.
+	header {
+		?Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		?X-Content-Type-Options "nosniff"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?X-Frame-Options "SAMEORIGIN"
+		?Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+	}
+
+	# ── Mercado Libre notifications ────────────────────────────────────────
+	# Mercado Libre apps whose notifications URL is our OAuth redirect URI
+	# POST every order, item and question event to /api/mcp-oauth/callback.
+	# The backend only answers them 200 and drops them, but they come in
+	# bursts: 2026-12-02 11:44-11:54 UTC about 5,850 a minute, and the
+	# backend queue behind them made Caddy answer 502 to ~5,500 requests,
+	# normal /mcp and dashboard calls included. Caddy now gives the same
+	# 200 itself. Only POSTs from Mercado Libre's HTTP client match: the
+	# real OAuth callback is a browser GET (or a browser form POST).
+	@mercado_libre_notification {
+		method POST
+		path /api/mcp-oauth/callback
+		header User-Agent *go-loco/restful*
+	}
+	handle @mercado_libre_notification {
+		respond 200
 	}
 
 	# ── Backend ────────────────────────────────────────────────────────────

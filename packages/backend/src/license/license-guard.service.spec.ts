@@ -36,6 +36,22 @@ describe('LicenseGuardService.checkLicenseActive (cloud)', () => {
     );
   });
 
+  it('does not count a community licence as an active plan on Cloud', async () => {
+    await expect(
+      make({ plan: 'community', status: 'active', expiresAt: null }).checkLicenseActive('o1'),
+    ).rejects.toThrow("This workspace's license is for self-hosted installations");
+  });
+
+  it('still lets a running Cloud trial through', async () => {
+    const until = new Date(Date.now() + 3 * day);
+    await expect(make({ plan: 'trial', status: 'active', expiresAt: until }).checkLicenseActive('o1')).resolves.toBeUndefined();
+  });
+
+  it('leaves self-hosted alone, community licence included', async () => {
+    const guard = make({ plan: 'community', status: 'active', expiresAt: null }, null, false);
+    await expect(guard.checkLicenseActive('o1')).resolves.toBeUndefined();
+  });
+
   it('stops a licence that is not active, and a workspace with none', async () => {
     await expect(make({ plan: 'starter', status: 'revoked' }).checkLicenseActive('o1')).rejects.toBeInstanceOf(ForbiddenException);
     await expect(make(null).checkLicenseActive('o1')).rejects.toBeInstanceOf(ForbiddenException);
@@ -126,5 +142,43 @@ describe('LicenseGuardService.getTrialState', () => {
     await expect(make(null).getTrialState('o1', now)).resolves.toBeNull();
     await expect(make({ plan: 'trial', status: 'active', expiresAt: ends }).getTrialState(undefined, now)).resolves.toBeNull();
     await expect(make({ plan: 'trial', status: 'active', expiresAt: ends }, null, false).getTrialState('o1', now)).resolves.toBeNull();
+  });
+});
+
+describe('LicenseGuardService.getUsage', () => {
+  function make(features: Record<string, number>) {
+    const prisma = {
+      connector: { count: jest.fn().mockResolvedValue(7) },
+      mcpServerConfig: { count: jest.fn().mockResolvedValue(2) },
+      organizationMember: { count: jest.fn().mockResolvedValue(2) },
+      user: { count: jest.fn().mockResolvedValue(1) },
+    };
+    const licenseService = {
+      getCurrentLicense: jest.fn().mockResolvedValue({ plan: 'starter', status: 'active', features }),
+    };
+    const guard = new LicenseGuardService(prisma as any, licenseService as any, { isCloud: () => true } as any);
+    return { guard, prisma };
+  }
+
+  it('counts the workspace users by active membership, so members invited from another workspace count', async () => {
+    const { guard, prisma } = make({ maxConnectors: 5, maxMcpServers: 3, maxUsers: 1 });
+    const usage = await guard.getUsage('u1', 'org_2');
+    expect(prisma.organizationMember.count).toHaveBeenCalledWith({
+      where: { organizationId: 'org_2', deactivatedAt: null },
+    });
+    expect(prisma.user.count).not.toHaveBeenCalled();
+    expect(usage.users).toEqual({ current: 2, max: 1, isOver: true });
+    expect(usage.connectors).toEqual({ current: 7, max: 5, isOver: true });
+    expect(usage.mcpServers).toEqual({ current: 2, max: 3, isOver: false });
+    expect(usage.isOverAny).toBe(true);
+  });
+
+  it('counts only active connectors and servers, File Search folders apart', async () => {
+    const { guard, prisma } = make({ maxConnectors: 5, maxMcpServers: 3, maxUsers: 1 });
+    await guard.getUsage('u1', 'org_2');
+    expect(prisma.connector.count).toHaveBeenCalledWith({
+      where: { organizationId: 'org_2', isActive: true, type: { not: 'FILE_SEARCH' } },
+    });
+    expect(prisma.mcpServerConfig.count).toHaveBeenCalledWith({ where: { organizationId: 'org_2', isActive: true } });
   });
 });

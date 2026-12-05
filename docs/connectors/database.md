@@ -27,6 +27,10 @@ The Database connector lets AI clients query databases directly through MCP. It 
 | **MongoDB** | `mongodb://user:pass@host:27017/dbname` or `mongodb+srv://...` |
 | **SQLite** | `sqlite:///absolute/path/to/db.sqlite` |
 
+On AnythingMCP Cloud, SQLite is not available, and parameters that point at files on the server are ignored with a warning in the log: `sslcert`, `sslkey`, `sslrootcert` and `options` for PostgreSQL, `tlsCAFile`, `tlsCRLFile` and `tlsCertificateKeyFile` for MongoDB. `sslmode` and every other parameter work as usual. Self-hosted instances accept them all.
+
+On AnythingMCP Cloud the connection string must also name the database host in the address itself, and the driver must connect to that host: `host` and `hostaddr` for PostgreSQL and `socketPath` for MySQL are refused, as are Unix sockets and a missing host. For `mongodb+srv://`, every server listed in the DNS SRV record must be a public address. MongoDB `authMechanism=MONGODB-AWS` and `MONGODB-OIDC` are refused, as they take credentials from the server's environment; use a username and password. Self-hosted instances accept all of these.
+
 ---
 
 ## Creating a Database Connector
@@ -64,6 +68,25 @@ curl -s http://localhost:4000/api/connectors \
     "authType": "CONNECTION_STRING"
   }'
 ```
+
+### Where the password is stored
+
+You can type the username and password into the connection string, as above. When the connector is saved, AnythingMCP moves them into the connector's encrypted credentials and stores the connection string without them; the database engine puts them back when it connects.
+
+- The dashboard and the API show the connection string without `user:password@`. An older connection string that still holds its password shows it as `********`.
+- To change the password, type `user:password@` into the connection string again. A string that still shows `********` keeps the stored password.
+- An API request that sends `authConfig` replaces it whole, the moved username and password included.
+- No export contains a password that has moved, an admin export included, so a connector restored from a backup needs it typed in again.
+- A connection string the parser cannot read, such as a multi-host MongoDB URL typed with its credentials, keeps them in place; the password is shown as `********`.
+- `scripts/secret-literals/report.ts` finds a DATABASE connector whose connection string still carries its password (and the same literal-secret cases other connector types have); `repair.ts` moves it, dry run by default, with a backup table before `--apply`. The backend also moves these at every start (below); the scripts are for checking what that pass could not move, and for an instance that has not restarted onto it yet.
+
+Connectors saved before v0.55.0 kept `user:password@` in the stored connection string. The backend moves those too: every start checks the stored database connection strings once and moves the credentials it still finds, the same way a save does. This needs no setting and works the same on AnythingMCP Cloud and self-hosted. The backend log shows the result with connector ids and counts, never a connection string:
+
+```
+Database connection strings: credentials of 2 connectors moved into the encrypted auth config (cm1…, cm2…); 1 left as is (cm3…); 0 failed
+```
+
+"Left as is" are connection strings that contain an `@` and that a save would not change either: no password in them, `{{VARIABLE}}` references, a string the parser cannot read, or a connector whose username or password is also set in its credentials. "Failed" names connectors whose stored credentials could not be read or written; they stay unchanged and the next start tries again.
 
 ---
 
@@ -192,11 +215,40 @@ MongoDB connectors generate tools that support native MongoDB operations:
 
 > **Important:** Database connectors execute queries directly against your database.
 
-1. **Use read-only credentials** — Create a dedicated database user with SELECT-only permissions
+1. **Use read-only credentials** — Create a dedicated database user with SELECT-only permissions. This is the only control that holds for every engine, every function and every stored procedure: AnythingMCP's own checks narrow what a query can do, but they cannot replace the database's permissions.
 2. **Limit accessible tables** — Use database-level grants to restrict which tables are visible
 3. **Use static queries when possible** — Pre-define queries to prevent unexpected operations
 4. **Enable audit logging** — Every query executed through MCP is logged in the audit trail
 5. **Use role-based access** — Create MCP roles that whitelist only specific database tools
+
+### How read-only is enforced
+
+A read-only query tool (the default) is checked in two layers before and while it runs:
+
+1. **The statement text.** Only one `SELECT` (or `WITH … SELECT`) is accepted; stacked statements, `SELECT … INTO` and row locks (`FOR UPDATE`) are refused, and so is a data-changing keyword (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, …) anywhere in the statement, not only at its start: `WITH c AS (SELECT 1) DELETE FROM t` is refused. String literals, quoted identifiers and comments are ignored, read the way the engine reads them, so `updated_at`, `"delete"` or `'DELETE'` still pass. On SQL Server, where a batch needs no semicolons, `EXEC`, `COMMIT`, `ROLLBACK`, `KILL`, `DBCC`, `BULK`, `BACKUP` and similar statements are refused as well.
+2. **The database session.** The text check cannot see what a function called by the `SELECT` does, so the statement also runs in a session where the database refuses or undoes writes:
+
+| Engine | How the session is made read-only |
+|---|---|
+| PostgreSQL | `BEGIN TRANSACTION READ ONLY`, then rolled back |
+| MySQL / MariaDB | `START TRANSACTION READ ONLY`, then rolled back (temporary tables can still be written) |
+| Oracle | `SET TRANSACTION READ ONLY`, never committed (a function with an autonomous transaction can still write) |
+| SAP HANA | `SET TRANSACTION READ ONLY` |
+| SQLite | the file is opened read-only |
+| Microsoft SQL Server | no read-only mode exists: the statement runs in a transaction that is always rolled back. Actions that leave the database (linked servers, mail, files) are not undone |
+| MongoDB | the engine only runs `find` queries |
+
+A read-only session does not cover what leaves it, so the text check also refuses these functions:
+
+| Engine | Refused functions |
+|---|---|
+| PostgreSQL | `dblink`, `dblink_exec`, `dblink_connect`, `dblink_connect_u`, `dblink_send_query`, `dblink_open` (own connection); `lo_import`, `lo_export`, `lo_unlink`, `lo_create`, `lo_creat`, `lo_from_bytea`, `lo_put`, `pg_read_file`, `pg_read_binary_file`, `pg_ls_*`, `pg_stat_file`, `pg_file_write` and the other adminpack file functions (server files); `set_config` (session settings); `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `pg_rotate_logfile`; `query_to_xml*`, `ts_stat`, `ts_rewrite`, `crosstab*` (they run SQL passed as text, which the check cannot see into) |
+| MySQL / MariaDB | `LOAD_FILE()` |
+| Microsoft SQL Server | `OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY` |
+
+The list cannot be complete: a function of your own database, or another extension, can still run SQL or reach outside the session. Whether that works depends only on the database user's privileges.
+
+The exceptions above are why a database user with SELECT-only permissions, and no rights on such functions, is still the recommendation for every engine.
 
 ---
 

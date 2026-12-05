@@ -11,6 +11,10 @@ updates:
       time: "07:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 10
+    # Wait a week after a release before proposing it: a hijacked package is
+    # usually spotted and pulled within days. Security updates are not delayed.
+    cooldown:
+      default-days: 7
     labels:
       - dependencies
     groups:
@@ -40,6 +44,16 @@ updates:
           - "jest"
           - "ts-jest"
           - "@types/jest"
+      # The OpenTelemetry packages share internal versions: bumping one alone
+      # nests copies the runtime image leaves out (scripts/check-runtime-deps.mjs).
+      opentelemetry:
+        patterns:
+          - "@opentelemetry/*"
+      # Same for the Sentry SDKs: backend and frontend share @sentry/core,
+      # and one bumped alone nests a second SDK copy in the backend.
+      sentry:
+        patterns:
+          - "@sentry/*"
     ignore:
       # Major upgrades require manual review (often include breaking API changes).
       - dependency-name: "*"
@@ -52,6 +66,8 @@ updates:
       day: monday
       time: "07:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     labels:
       - dependencies
       - github-actions

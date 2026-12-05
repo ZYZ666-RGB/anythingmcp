@@ -1,10 +1,11 @@
 name: Dependabot auto-merge
 
-# Auto-merge low-risk Dependabot PRs (npm patch/minor and github-actions
-# patch/minor) once required CI checks pass. Higher-risk bumps — major
-# updates, Docker base-image bumps (e.g. node 22 → 25), or any major bump
-# of a GitHub Action (deploy, scp, etc.) — are labelled `needs-review` and
-# left for a human.
+# Auto-merge low-risk Dependabot PRs once required CI checks pass: patch and
+# minor bumps of npm packages that are only development dependencies, and
+# patch/minor bumps of GitHub Actions. Everything else is labelled
+# `needs-review` and left for a human: npm packages that ship in the runtime
+# image (they run next to every workspace's connector credentials), major
+# updates, and Docker base-image bumps (e.g. node 22 → 25).
 #
 # Safety model:
 #   - Uses `gh pr merge --auto`, which only fires once GitHub's required
@@ -26,10 +27,14 @@ jobs:
   triage:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    # Serialize the comment lookup/create pair across rebases of the same PR.
+    concurrency:
+      group: dependabot-triage-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
       - name: Fetch Dependabot metadata
         id: meta
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -39,6 +44,7 @@ jobs:
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
           ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
           DEP_NAMES: ${{ steps.meta.outputs.dependency-names }}
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
         run: |
           set -euo pipefail
           echo "update-type=$UPDATE_TYPE"
@@ -49,12 +55,24 @@ jobs:
           AUTO=false
           REASON="default-deny"
 
-          # Allow patch+minor for npm and github-actions.
+          # Allow patch+minor for GitHub Actions, and for npm only when every
+          # package in the PR (grouped PRs carry several) is a development
+          # dependency. Runtime packages ("direct:production", "indirect")
+          # are reviewed by a human.
           if [[ "$UPDATE_TYPE" == "version-update:semver-patch" \
              || "$UPDATE_TYPE" == "version-update:semver-minor" ]]; then
-            if [[ "$ECOSYSTEM" == "npm_and_yarn" || "$ECOSYSTEM" == "github_actions" ]]; then
+            if [[ "$ECOSYSTEM" == "github_actions" ]]; then
               AUTO=true
-              REASON="patch-or-minor-on-low-risk-ecosystem"
+              REASON="patch-or-minor-github-action"
+            elif [[ "$ECOSYSTEM" == "npm_and_yarn" ]]; then
+              RUNTIME=$(jq -r '[.[] | select(.dependencyType != "direct:development") | .dependencyName] | join(", ")' <<<"${DEPS_JSON:-[]}")
+              TOTAL=$(jq -r 'length' <<<"${DEPS_JSON:-[]}")
+              if [[ "$TOTAL" -gt 0 && -z "$RUNTIME" ]]; then
+                AUTO=true
+                REASON="patch-or-minor-dev-dependencies-only"
+              else
+                REASON="runtime dependency ($RUNTIME)"
+              fi
             else
               REASON="ecosystem-not-allowlisted ($ECOSYSTEM)"
             fi
@@ -84,8 +102,28 @@ jobs:
       - name: Label as needs-review
         if: steps.decide.outputs.auto != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: |
-          gh pr edit "$PR_URL" --add-label "needs-review" || true
-          gh pr comment "$PR_URL" --body "Skipping auto-merge: ${{ steps.decide.outputs.reason }}. A human should review this bump."
+          REVIEW_REASON: ${{ steps.decide.outputs.reason }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const reason = process.env.REVIEW_REASON;
+            if (!reason) throw new Error('Missing auto-merge review reason');
+            try {
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['needs-review'] });
+            } catch {
+              core.warning('Could not add needs-review label; continuing with the review notice.');
+            }
+            const body = `Skipping auto-merge: ${reason}. A human should review this bump.`;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            if (comments.some((comment) =>
+              comment.user?.login === 'github-actions[bot]' && comment.body === body
+            )) {
+              core.info('The same review reason is already posted.');
+              return;
+            }
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });

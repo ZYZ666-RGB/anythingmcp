@@ -39,6 +39,13 @@ describe('odoo adapter — static spec conformance', () => {
     expect(i).toContain('/jsonrpc');
   });
 
+  it("tells the model to send attachment content as raw on Odoo 19.3 and later", () => {
+    const i = (adapter as unknown as { instructions: string }).instructions;
+    expect(i).toContain('Odoo 19.3 and later');
+    expect(i).toMatch(/`ir\.attachment` has no `datas` field/);
+    expect(i).toContain('as `raw`');
+  });
+
   it("steers res.partner calls away from the mobile field Odoo 19 removed", () => {
     const i = (adapter as unknown as { instructions: string }).instructions;
     expect(i).toContain('no `mobile`');
@@ -54,6 +61,9 @@ describe('odoo adapter — static spec conformance', () => {
     // The partner wrapper's fixed field list must work on Odoo 19 as shipped.
     const partners = tools.find((t) => t.name === 'odoo_list_partners');
     expect(JSON.stringify(partners?.endpointMapping)).not.toContain('"mobile"');
+    // customer_rank / supplier_rank come with the Invoicing app: an Odoo
+    // without it answers the setup check (this tool) with Invalid field.
+    expect(JSON.stringify(partners?.endpointMapping)).not.toMatch(/customer_rank|supplier_rank/);
   });
 
   it("tells call_method to pass required arguments by name and one id for singleton actions", () => {
@@ -65,6 +75,11 @@ describe('odoo adapter — static spec conformance', () => {
     expect(call?.parameters.properties.kwargs.description).toContain('vals_list');
     expect(call?.parameters.properties.ids.description).toContain('Expected singleton');
     expect(call?.parameters.properties.ids.description).toContain('message_post');
+  });
+
+  it("waits up to 90 s for call_method, like the JSON-RPC adapter (a slow action or report)", () => {
+    const call = a.tools.find((t) => t.name === 'odoo_call_method');
+    expect(call?.endpointMapping.timeoutMs).toBe(90000);
   });
 
   it("ships both a generic search_read and the common wrappers", () => {

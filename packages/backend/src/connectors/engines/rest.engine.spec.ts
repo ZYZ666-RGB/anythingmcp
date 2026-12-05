@@ -1,4 +1,4 @@
-import { RestEngine, parseRetryAfterMs, serializeRepeatedParams } from './rest.engine';
+import { RestEngine, isExhaustedQuotaBody, parseRetryAfterMs, serializeRepeatedParams } from './rest.engine';
 import { OAuth2TokenService } from './oauth2-token.service';
 import { LoginTokenService } from './login-token.service';
 import axios, { AxiosError } from 'axios';
@@ -186,6 +186,73 @@ describe('RestEngine', () => {
     });
   });
 
+  describe('path parameter values', () => {
+    const base = { baseUrl: 'https://api.example.com/v1', authType: 'NONE' };
+
+    it('keeps a relative path on the base URL even when a value is a full URL', async () => {
+      mockedAxios.mockResolvedValue({ data: {} });
+      await expect(
+        engine.execute(base, { method: 'GET', path: '{next}' }, { next: 'https://other.example.net/x' }),
+      ).rejects.toThrow(/path parameter "next".*URL scheme/);
+      await expect(
+        engine.execute(base, { method: 'GET', path: '/{id}' }, { id: '//other.example.net/x' }),
+      ).resolves.toBeDefined();
+      expect(mockedAxios).toHaveBeenCalledTimes(1);
+      expect(mockedAxios).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://api.example.com/v1/other.example.net/x' }),
+      );
+    });
+
+    it.each([
+      ['a ".." segment', '../admin'],
+      ['an encoded ".." segment', '%2e%2e/admin'],
+      ['"?"', 'x?admin=true'],
+      ['"#"', 'x#frag'],
+      ['"\\"', 'x\\..\\admin'],
+      ['a control character', 'x\r\nHost: other'],
+    ])('refuses %s in a value substituted as is, before any request', async (_what, value) => {
+      await expect(
+        engine.execute(base, { method: 'GET', path: '/items/{id}/details' }, { id: value }),
+      ).rejects.toThrow(/path parameter "id"/);
+      expect(mockedAxios).not.toHaveBeenCalled();
+    });
+
+    it('still accepts a sub-path with slashes when the tool does not encode', async () => {
+      mockedAxios.mockResolvedValue({ data: {} });
+      await engine.execute(base, { method: 'GET', path: '/repos/{repo_path}/files' }, { repo_path: 'org/team/repo' });
+      expect(mockedAxios).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://api.example.com/v1/repos/org/team/repo/files' }),
+      );
+    });
+
+    it('accepts a query string in a placeholder that ends the template', async () => {
+      mockedAxios.mockResolvedValue({ data: {} });
+      await engine.execute(base, { method: 'GET', path: '/v2{next_url}' }, { next_url: '/returns?page=2&token=a' });
+      expect(mockedAxios).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://api.example.com/v1/v2/returns?page=2&token=a' }),
+      );
+    });
+
+    it('keeps an absolute template as it is, with values substituted', async () => {
+      mockedAxios.mockResolvedValue({ data: {} });
+      await engine.execute(
+        base,
+        { method: 'GET', path: 'https://{index_host}.vendor.example/stats/{id}' },
+        { index_host: 'idx-1', id: '42' },
+      );
+      expect(mockedAxios).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://idx-1.vendor.example/stats/42' }),
+      );
+    });
+
+    it('refuses a value that is a whole ".." segment even when the tool encodes', async () => {
+      await expect(
+        engine.execute(base, { method: 'GET', path: '/items/{id}', encodePathParams: true }, { id: '..' }),
+      ).rejects.toThrow(/path parameter "id"/);
+      expect(mockedAxios).not.toHaveBeenCalled();
+    });
+  });
+
   it('hands back only the response headers the mapping asked for, lower-cased', async () => {
     mockedAxios.mockResolvedValue({
       data: [{ id: 1 }],
@@ -243,6 +310,27 @@ describe('RestEngine', () => {
     });
     // The marker key itself must never reach the wire.
     expect(sent.params).not.toHaveProperty('__rawquery');
+  });
+
+  it('leaves out an OData $skip of 0 (Graph refuses $skip with $search)', async () => {
+    mockedAxios.mockResolvedValue({ data: {} });
+    const mapping = {
+      method: 'GET',
+      path: '/me/messages',
+      queryParams: { $search: '$search', $top: '$top', $skip: '$skip' },
+    };
+    const config = { baseUrl: 'https://graph.microsoft.com/v1.0', authType: 'NONE' };
+
+    await engine.execute(config, mapping, { search: '"invoice"', top: 25, skip: 0 });
+    await engine.execute(config, mapping, { search: '"invoice"', top: 25, skip: '0' });
+    await engine.execute(config, mapping, { top: 25, skip: 50 });
+
+    const params = mockedAxios.mock.calls.map(
+      (c) => (c[0] as unknown as { params: Record<string, unknown> }).params,
+    );
+    expect(params[0]).toEqual({ $search: '"invoice"', $top: 25 });
+    expect(params[1]).toEqual({ $search: '"invoice"', $top: 25 });
+    expect(params[2]).toEqual({ $top: 25, $skip: 50 });
   });
 
   it('drops __rawquery keys that would reach the prototype chain', async () => {
@@ -812,6 +900,35 @@ describe('RestEngine', () => {
         expect(mockedAxios).toHaveBeenCalledTimes(1);
       });
 
+      it('does not retry a 429 whose body says the daily quota is used up', async () => {
+        const daily = (data: unknown) =>
+          new AxiosError('limited', undefined, undefined, {}, { status: 429, data, headers: {} } as any);
+        mockedAxios.mockRejectedValueOnce(daily({ error: 'Exceeded daily rate limit' }));
+        await expect(call()).rejects.toBeInstanceOf(AxiosError);
+        expect(mockedAxios).toHaveBeenCalledTimes(1);
+
+        mockedAxios.mockClear();
+        mockedAxios.mockRejectedValueOnce(
+          daily('{"code":429,"message":"You have run out of API credits for the day.","status":"error"}'),
+        );
+        await expect(call()).rejects.toBeInstanceOf(AxiosError);
+        expect(mockedAxios).toHaveBeenCalledTimes(1);
+      });
+
+      it('still retries a per-minute limit once', async () => {
+        mockedAxios
+          .mockRejectedValueOnce(
+            new AxiosError('limited', undefined, undefined, {}, {
+              status: 429,
+              data: { message: 'You have run out of API credits for the current minute.' },
+              headers: {},
+            } as any),
+          )
+          .mockResolvedValueOnce({ data: { ok: true } });
+        await expect(call()).resolves.toEqual({ ok: true });
+        expect(mockedAxios).toHaveBeenCalledTimes(2);
+      });
+
       it('treats a 503 with a long Retry-After the same way', async () => {
         mockedAxios.mockRejectedValue(limited(503, '120'));
         await expect(call()).rejects.toBeInstanceOf(AxiosError);
@@ -973,6 +1090,14 @@ describe('RestEngine', () => {
         expect(mockedAxios).toHaveBeenCalledTimes(1);
       });
 
+      it.each(['GET', 'PUT'])('does not resend a %s that used up its whole deadline', async (method) => {
+        mockedAxios.mockRejectedValue(
+          new AxiosError('timeout of 30000ms exceeded', 'ECONNABORTED', undefined, {}),
+        );
+        await expect(call(method)).rejects.toThrow(/\(ECONNABORTED\)/);
+        expect(mockedAxios).toHaveBeenCalledTimes(1);
+      });
+
       it.each(['GET', 'PUT'])('still retries a %s that timed out', async (method) => {
         mockedAxios
           .mockRejectedValueOnce(timeout())
@@ -1077,6 +1202,46 @@ describe('RestEngine', () => {
         engine.execute(
           { baseUrl: 'https://api.example.com', authType: 'NONE' },
           { method: 'GET', path: '/' },
+          {},
+        ),
+      ).rejects.toBeInstanceOf(AxiosError);
+    });
+
+    it.each([
+      ['GET', 'aborted', /^The API started its answer \(HTTP 200\) but closed the connection before it was complete\. Try again/],
+      ['POST', 'stream has been aborted', /closed the connection before it was complete\. The API may still have run this POST/],
+    ])('restates a %s answer cut off mid-body (%s)', async (method, message, expected) => {
+      const original = new AxiosError(message, 'ECONNRESET', undefined, {}, {
+        status: 200,
+        statusText: 'OK',
+        data: undefined,
+      } as any);
+      mockedAxios.mockRejectedValue(original);
+
+      const thrown = (await engine
+        .execute(
+          { baseUrl: 'https://api.example.com', authType: 'NONE' },
+          { method, path: '/' },
+          {},
+        )
+        .catch((e: unknown) => e)) as Error & { code?: string };
+
+      expect(thrown).not.toBeInstanceOf(AxiosError);
+      expect(thrown.message).toMatch(expected);
+      expect(thrown.cause).toBe(original);
+      expect(thrown.code).toBe('ECONNRESET');
+      expect(mockedAxios).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves an error status with the message "aborted" untouched', async () => {
+      mockedAxios.mockRejectedValue(
+        new AxiosError('aborted', 'ECONNRESET', undefined, {}, { status: 502, data: {} } as any),
+      );
+
+      await expect(
+        engine.execute(
+          { baseUrl: 'https://api.example.com', authType: 'NONE' },
+          { method: 'POST', path: '/' },
           {},
         ),
       ).rejects.toBeInstanceOf(AxiosError);
@@ -1988,6 +2153,65 @@ describe('RestEngine', () => {
       appendSpy.mockRestore();
     });
 
+    it('reads an amcp-file reference from the uploads store for the connector workspace, without downloading anything', async () => {
+      const fileUploads = {
+        resolveForEngine: jest.fn().mockResolvedValue({
+          buffer: Buffer.from('zip-bytes'),
+          filename: 'planner pages.zip',
+          contentType: 'application/zip',
+        }),
+      };
+      const withUploads = new RestEngine(
+        mockOAuth2TokenService,
+        mockLoginTokenService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        fileUploads as any,
+      );
+      mockedAxios.mockResolvedValueOnce({ data: { listing_file_id: 9 } });
+      const appendSpy = jest.spyOn(FormData.prototype, 'append');
+
+      const result = await withUploads.execute(
+        { baseUrl: 'https://openapi.etsy.com', authType: 'NONE', organizationId: 'org-1' },
+        {
+          method: 'POST',
+          path: '/v3/application/shops/1/listings/2/files',
+          bodyEncoding: 'form-data',
+          bodyMapping: { file: { __file: '$file_url' }, name: '$name' },
+        },
+        { file_url: ' amcp-file:0123456789abcdef01234567 ', name: 'Planner' },
+      );
+
+      expect(result).toEqual({ listing_file_id: 9 });
+      expect(fileUploads.resolveForEngine).toHaveBeenCalledWith('amcp-file:0123456789abcdef01234567', 'org-1');
+      expect(mockedFetchOutbound).not.toHaveBeenCalled();
+      expect(appendSpy).toHaveBeenCalledWith(
+        'file',
+        expect.any(Buffer),
+        expect.objectContaining({ filename: 'planner_pages.zip', contentType: 'application/zip' }),
+      );
+      appendSpy.mockRestore();
+    });
+
+    it('refuses an amcp-file reference when the uploads store is not available', async () => {
+      await expect(
+        engine.execute(
+          { baseUrl: 'https://openapi.etsy.com', authType: 'NONE', organizationId: 'org-1' },
+          {
+            method: 'POST',
+            path: '/v3/application/shops/1/listings/2/files',
+            bodyEncoding: 'form-data',
+            bodyMapping: { file: { __file: '$file_url' } },
+          },
+          { file_url: 'amcp-file:0123456789abcdef01234567' },
+        ),
+      ).rejects.toThrow(/not available on this server/);
+      expect(mockedFetchOutbound).not.toHaveBeenCalled();
+    });
+
     it('names the part after the redirected finalUrl, not the original short link', async () => {
       mockedFetchOutbound.mockResolvedValueOnce(
         fetchResult({
@@ -2262,6 +2486,15 @@ describe('RestEngine — bodyTemplate that will not parse', () => {
     }).catch((e) => e);
     expect(err.message).not.toMatch(/super-secret/);
   });
+
+  it('never quotes the start of the body, where an unquoted value can sit', async () => {
+    // Connector env vars are written into the template before the call, so
+    // the template the engine renders can start with a raw credential. V8
+    // says `Unexpected token 's', "sk_live_ab"... is not valid JSON`.
+    const err: any = await call('sk_live_abcdef {"a": ${given}}', { given: 1 }).catch((e) => e);
+    expect(err.message).toMatch(/produced invalid JSON after interpolation \(it is not valid JSON\)/);
+    expect(err.message).not.toMatch(/sk_live/);
+  });
 });
 
 describe('parseRetryAfterMs', () => {
@@ -2278,5 +2511,21 @@ describe('parseRetryAfterMs', () => {
     expect(parseRetryAfterMs(undefined)).toBeNull();
     expect(parseRetryAfterMs('')).toBeNull();
     expect(parseRetryAfterMs('soon')).toBeNull();
+  });
+});
+
+describe('isExhaustedQuotaBody', () => {
+  it('spots daily and monthly quotas in strings, buffers and objects', () => {
+    expect(isExhaustedQuotaBody({ error: 'Exceeded daily rate limit' })).toBe(true);
+    expect(isExhaustedQuotaBody(Buffer.from('Daily limit reached'))).toBe(true);
+    expect(isExhaustedQuotaBody('You have run out of API credits for the month')).toBe(true);
+    expect(isExhaustedQuotaBody({ message: 'Monthly quota exceeded' })).toBe(true);
+  });
+
+  it('leaves short-window limits and unrelated bodies alone', () => {
+    expect(isExhaustedQuotaBody('Daily limit reached, 10 requests per second')).toBe(false);
+    expect(isExhaustedQuotaBody({ message: 'Too Many Requests' })).toBe(false);
+    expect(isExhaustedQuotaBody(undefined)).toBe(false);
+    expect(isExhaustedQuotaBody(42)).toBe(false);
   });
 });

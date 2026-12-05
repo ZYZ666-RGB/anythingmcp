@@ -576,6 +576,26 @@ describe('SoapEngine', () => {
       const headers = mockedAxios.post.mock.calls[0][2]?.headers as Record<string, string>;
       expect(headers['X-Key']).toBe('sk-123');
     });
+
+    it('refuses an API key header name that would write to the prototype', async () => {
+      mockedAxios.post.mockResolvedValue({
+        status: 200,
+        data: '<Envelope><Body><Resp/></Body></Envelope>',
+      });
+
+      await expect(
+        engine.execute(
+          {
+            ...baseConfig,
+            authType: 'API_KEY',
+            authConfig: { headerName: '__proto__', apiKey: 'sk-123' },
+          },
+          baseMapping,
+          { userId: '1' },
+        ),
+      ).rejects.toThrow(/Invalid API key header name/);
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+    });
   });
 
   describe('WS-Security UsernameToken', () => {
@@ -825,6 +845,41 @@ describe('SoapEngine', () => {
       const calledUrl = mockedAxios.post.mock.calls[0][0];
       expect(calledUrl).toContain('internal.local:8080');
       expect(calledUrl).not.toContain('external.public');
+    });
+
+    it('calls https when the base URL is https and the WSDL names http on the same host', async () => {
+      mockedAxios.post.mockResolvedValue({
+        status: 200,
+        data: '<Envelope><Body><Resp/></Body></Envelope>',
+      });
+
+      await engine.execute(
+        { baseUrl: 'https://shop.example.com/Servis/UyeServis.svc', authType: 'NONE' },
+        {
+          ...baseMapping,
+          endpoint: 'http://shop.example.com/Servis/UyeServis.svc',
+        },
+        { userId: '1' },
+      );
+
+      expect(mockedAxios.post.mock.calls[0][0]).toBe(
+        'https://shop.example.com/Servis/UyeServis.svc',
+      );
+    });
+
+    it('keeps an https WSDL endpoint when the base URL is http on the same host', async () => {
+      mockedAxios.post.mockResolvedValue({
+        status: 200,
+        data: '<Envelope><Body><Resp/></Body></Envelope>',
+      });
+
+      await engine.execute(
+        { baseUrl: 'http://shop.example.com/service', authType: 'NONE' },
+        { ...baseMapping, endpoint: 'https://shop.example.com/service' },
+        { userId: '1' },
+      );
+
+      expect(mockedAxios.post.mock.calls[0][0]).toBe('https://shop.example.com/service');
     });
   });
 

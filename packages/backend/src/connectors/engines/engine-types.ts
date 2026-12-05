@@ -18,14 +18,17 @@ export interface RestEndpointMapping {
    * Reserved keys, each opt-in: `__raw` (non-JSON body), `__merge` (spread an
    * object argument), `__spread` (form bodies), `{ "__file": "$p" }` (multipart
    * upload), `{ "__json": <template> }` (the field is sent as the JSON text
-   * of its resolved value) and `{ "__mime": { to, cc, bcc, from, replyTo, subject,
+   * of its resolved value), `{ "__jsonFile": <template>, "__filename"?: "x.json" }`
+   * (form-data only: the field is sent as a file part holding that JSON text)
+   * and `{ "__mime": { to, cc, bcc, from, replyTo, subject,
    * subjectPrefix, text, html, inReplyTo, references }, "__encoding"?:
    * "base64url" | "base64" | "none" }`, which builds an RFC 5322 message where
    * the marker stands (see mime-message.util.ts).
    */
   bodyMapping?: Record<string, unknown>;
   bodyTemplate?: string;
-  bodyEncoding?: 'json' | 'form-urlencoded' | 'form-data' | 'xml' | string;
+  /** `binary`: the body is the bytes of the one `{ "__file": "$p" }` field. */
+  bodyEncoding?: 'json' | 'form-urlencoded' | 'form-data' | 'xml' | 'binary' | string;
   headers?: Record<string, string>;
   /**
    * Timeout of one call in ms, for slow endpoints such as image generation.
@@ -37,6 +40,13 @@ export interface RestEndpointMapping {
    * takes out (base64 images). At most 50 MB; absent: TOOL_MAX_RESPONSE_BYTES.
    */
   maxResponseBytes?: number;
+  /**
+   * The response carries a link to the data instead of the data: fetch it on
+   * the server (https, `allowedHosts` only, SSRF-guarded, no credentials),
+   * gunzip, parse TSV/CSV/JSON and return one page of rows. See
+   * download-follow.util.ts.
+   */
+  download?: import('./download-follow.util').DownloadFollowConfig;
 }
 
 export interface GraphqlEndpointMapping {
@@ -126,6 +136,8 @@ export type AnyEndpointMapping =
  *               `transform.include`.
  */
 export interface ResponseMapping {
+  /** Opt-in authenticated OneNote page rendering, before response shaping. */
+  render?: 'onenote-page';
   cacheTtl?: number;
   type?: string;
   fields?: string[];

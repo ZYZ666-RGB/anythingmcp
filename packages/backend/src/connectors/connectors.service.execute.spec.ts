@@ -65,6 +65,24 @@ describe('ConnectorsService.executeConnectorCall placeholders', () => {
     );
   });
 
+  it('passes the configured renderer through the Run Test execution path', async () => {
+    const mapping = { method: 'GET', path: '/me/onenote/pages/{page_id}/content' };
+    await service.executeConnectorCall(
+      { ...substack(null), baseUrl: 'https://graph.microsoft.com/v1.0' },
+      mapping,
+      { page_id: 'page' },
+      'preview',
+      undefined,
+      { responseMapping: { render: 'onenote-page' } },
+    );
+    expect(restEngine.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ baseUrl: 'https://graph.microsoft.com/v1.0' }),
+      mapping,
+      { page_id: 'page' },
+      { render: 'onenote-page' },
+    );
+  });
+
   describe('outbound proxy', () => {
     const before = process.env.CONNECTOR_PROXY_URL;
     afterEach(() => {
@@ -190,6 +208,69 @@ describe('ConnectorsService.executeConnectorCall placeholders', () => {
     it('behaves as before without a schema', async () => {
       await service.executeConnectorCall(ads(), mapping, { customer_id: '1' }, 'gads');
       expect(sent()).not.toHaveProperty('campaign_name');
+    });
+  });
+
+  // As on a real MCP call: a Telegram send with no chat and no default chat
+  // is refused instead of reaching Telegram with an empty chat_id.
+  describe('required env defaults', () => {
+    const telegram = (defaultChat: string) =>
+      ({
+        ...substack({ TELEGRAM_DEFAULT_CHAT_ID: defaultChat }),
+        baseUrl: 'https://api.telegram.org/botTOKEN',
+        config: { adapterSlug: 'telegram-bot' },
+      }) as any;
+    const mapping = {
+      method: 'POST',
+      path: '/sendMessage',
+      envDefaults: { chat_id: 'TELEGRAM_DEFAULT_CHAT_ID' },
+      bodyMapping: { chat_id: '$chat_id', text: '$text' },
+    } as any;
+
+    it('refuses a send with no chat and no default chat', async () => {
+      await expect(
+        service.executeConnectorCall(telegram(''), mapping, { text: 'hi' }, 'telegram_bot_send_message'),
+      ).rejects.toThrow(/TELEGRAM_DEFAULT_CHAT_ID is empty\), so no request was sent to Telegram/);
+      expect(restEngine.execute).not.toHaveBeenCalled();
+    });
+
+    it('sends to the default chat when one is set', async () => {
+      await service.executeConnectorCall(telegram('4242'), mapping, { text: 'hi' }, 'telegram_bot_send_message');
+      expect(restEngine.execute.mock.calls[0][2]).toMatchObject({ chat_id: '4242', text: 'hi' });
+    });
+  });
+
+  // As on a real MCP call: a parameter limited to a connector variable's list
+  // (envAllowlist) is filled from a single value, and anything outside the
+  // list is refused before a request is sent (#1963).
+  describe('env allowlist', () => {
+    const ga4 = (propertyIds: string) =>
+      ({
+        ...substack({ GA4_PROPERTY_IDS: propertyIds }),
+        baseUrl: 'https://analyticsadmin.googleapis.com',
+        config: { adapterSlug: 'google-analytics-4' },
+      }) as any;
+    const mapping = {
+      method: 'GET',
+      path: '/v1beta/properties/{property_id}',
+      envAllowlist: { property_id: { variable: 'GA4_PROPERTY_IDS', normalize: 'digits' } },
+    } as any;
+
+    it('fills the only allowed property when the call names none', async () => {
+      await service.executeConnectorCall(ga4('385356434'), mapping, {}, 'ga4_get_property_details');
+      expect(restEngine.execute.mock.calls[0][2]).toMatchObject({ property_id: '385356434' });
+    });
+
+    it('refuses a property outside the list without sending a request', async () => {
+      await expect(
+        service.executeConnectorCall(ga4('385356434,412345678'), mapping, { property_id: '111' }, 'ga4_get_property_details'),
+      ).rejects.toThrow(/Allowed: 385356434, 412345678/);
+      expect(restEngine.execute).not.toHaveBeenCalled();
+    });
+
+    it('passes any property through when the setting is empty', async () => {
+      await service.executeConnectorCall(ga4(''), mapping, { property_id: '999' }, 'ga4_get_property_details');
+      expect(restEngine.execute.mock.calls[0][2]).toMatchObject({ property_id: '999' });
     });
   });
 });

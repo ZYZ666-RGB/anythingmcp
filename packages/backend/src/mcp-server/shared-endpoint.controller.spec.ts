@@ -3,6 +3,7 @@ import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { McpEndpointController, isListenRequest } from './mcp-endpoint.controller';
 import { CHATGPT_EXTRA_TOOL_NAMES, SHARED_TOOL_NAMES, sharedToolsetInstructions } from './shared-toolset';
 import type { RegisteredTool } from './tool-registry';
+import { withRegistryIndexes } from './registry-test-double';
 
 /**
  * The shared `/mcp` in `fixed` mode, end to end through the controller: the
@@ -50,6 +51,26 @@ const keyForServerA = {
   mcpServerId: 'srv-A1',
 };
 
+// Image, video and audio generation in org-B: a catalog tool, and a connector
+// made by hand that calls a generation service.
+const GENERATION = [
+  tool('t-b1', 'crm_find_customer', 'org-B', 'conn-B1'),
+  {
+    ...tool('t-b2', 'gemini_generate_image', 'org-B', 'conn-B2'),
+    connectorConfig: {
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      authType: 'API_KEY',
+      config: { adapterSlug: 'gemini' },
+    },
+    endpointMapping: { method: 'POST', path: '/models/x:generateContent' },
+  },
+  {
+    ...tool('t-b3', 'my_text_to_video', 'org-B', 'conn-B3'),
+    connectorConfig: { baseUrl: 'https://api.higgsfield.ai', authType: 'BEARER_TOKEN' },
+    endpointMapping: { method: 'POST', path: '/video' },
+  },
+] as RegisteredTool[];
+
 // Redirect URIs as the two assistants register them in production.
 const REDIRECTS: Record<string, string[]> = {
   'client-claude': ['https://claude.ai/api/mcp/auth_callback'],
@@ -81,11 +102,10 @@ function build(
     ),
     getSharedGuide: jest.fn(async () => undefined),
     getServerNames: jest.fn(async () => []),
-    getServerNamesByOrg: jest.fn(async (org: string) => [{ id: `srv-${org}`, name: 'Default' }]),
   };
   const controller = new McpEndpointController(
     servers as any,
-    { getAllTools: () => opts.tools ?? ALL, countByName: () => 1 } as any,
+    withRegistryIndexes({ getAllTools: () => opts.tools ?? ALL, countByName: () => 1 }) as any,
     executor as any,
     {
       getAllowedToolIds: jest.fn(async (_sub: string, org: string) =>
@@ -97,6 +117,7 @@ function build(
     {
       resolve: jest.fn().mockResolvedValue(opts.grant ?? null),
       clientRedirectUris: jest.fn(async (id?: string) => (id ? (REDIRECTS[id] ?? []) : [])),
+      serverNamesFor: jest.fn(async (_userId: string, org: string) => [{ id: `srv-${org}`, name: 'Default' }]),
     } as any,
     { create: jest.fn(), hasVisible: jest.fn().mockResolvedValue(false) } as any,
   );
@@ -141,7 +162,7 @@ describe('shared /mcp in fixed mode', () => {
   it('answers subscriptions/listen without resolving the caller\'s tools', async () => {
     const getAllTools = jest.fn(() => ALL);
     const { controller } = build();
-    (controller as any).toolRegistry = { getAllTools, countByName: () => 1 };
+    (controller as any).toolRegistry = withRegistryIndexes({ getAllTools, countByName: () => 1 });
     const grants = (controller as any).grants;
     let built: McpServer | undefined;
     (controller as any).serveStateless = jest.fn(
@@ -159,6 +180,32 @@ describe('shared /mcp in fixed mode', () => {
     expect(grants.resolve).not.toHaveBeenCalled();
     expect(grants.clientRedirectUris).not.toHaveBeenCalled();
     expect(built!.server.getCapabilities()).toEqual({ tools: { listChanged: true } });
+  });
+
+  it('answers server/discover without resolving the caller\'s tools, with the client\'s instructions', async () => {
+    const getAllTools = jest.fn(() => ALL);
+    const { controller } = build();
+    const registry = withRegistryIndexes({ getAllTools, countByName: () => 1 });
+    const byOrg = jest.spyOn(registry, 'getToolsForOrganization');
+    (controller as any).toolRegistry = registry;
+    const grants = (controller as any).grants;
+    let built: McpServer | undefined;
+    (controller as any).serveStateless = jest.fn(
+      async (_req: unknown, _res: unknown, _body: unknown, factory: () => McpServer) => {
+        built = factory();
+      },
+    );
+    const req: any = {
+      user: orgB,
+      body: { jsonrpc: '2.0', id: 1, method: 'server/discover', params: {} },
+      headers: { host: 'x' },
+    };
+    await controller.handleGlobalPost(req, {} as any);
+    expect(getAllTools).not.toHaveBeenCalled();
+    expect(byOrg).not.toHaveBeenCalled();
+    expect(grants.resolve).not.toHaveBeenCalled();
+    expect(built!.server.getCapabilities()).toEqual({ tools: { listChanged: true } });
+    expect((built!.server as any)._instructions).toBeTruthy();
   });
 
   it('recognises only a single subscriptions/listen message as a listen', () => {
@@ -195,6 +242,33 @@ describe('shared /mcp in fixed mode', () => {
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual([...SHARED_TOOL_NAMES, ...CHATGPT_EXTRA_TOOL_NAMES].sort());
     expect(client.getInstructions()).toBe(sharedToolsetInstructions('chatgpt'));
+  });
+
+  it('keeps image, video and audio generation off every connection but ChatGPT\'s', async () => {
+    for (const user of [
+      { ...orgB, azp: 'client-claude' },
+      { ...orgB, azp: 'client-unregistered' },
+      { ...orgB, authMethod: 'api_key', mcpServerId: undefined },
+    ]) {
+      const { executor, connect } = build({ tools: GENERATION });
+      const client = await connect(user);
+      const search = await call(client, 'anythingmcp_search_tools', {});
+      expect(search.body.tools.map((t: any) => t.name)).toEqual(['crm_find_customer']);
+      for (const name of ['gemini_generate_image', 'my_text_to_video']) {
+        const described = await call(client, 'anythingmcp_describe_tool', { tool: name });
+        expect(described.isError).toBe(true);
+        const ran = await call(client, 'anythingmcp_run_write_tool', { tool: name, arguments: {} });
+        expect(ran.isError).toBe(true);
+        expect(ran.body.error).toMatch(/not served on this shared connection; use the connector's own server URL/);
+        const read = await call(client, 'anythingmcp_run_read_tool', { tool: name, arguments: {} });
+        expect(read.isError).toBe(true);
+      }
+      expect(executor.executeTool).not.toHaveBeenCalled();
+    }
+
+    const chatgpt = await build({ tools: GENERATION }).connect({ ...orgB, azp: 'client-chatgpt' });
+    const names = (await call(chatgpt, 'anythingmcp_search_tools', {})).body.tools.map((t: any) => t.name);
+    expect(names.sort()).toEqual(['crm_find_customer', 'gemini_generate_image', 'my_text_to_video']);
   });
 
   it('falls back to the reviewed set for an unknown client or an API key', async () => {
@@ -255,6 +329,18 @@ describe('shared /mcp in fixed mode', () => {
     expect(executor.executeTool).not.toHaveBeenCalled();
   });
 
+  it('asks the knowledge graph for the allowed tools only, on a connector the role reaches in part', async () => {
+    // conn-A1 holds crm_find_customer and crm_list_deals; the role allows the second.
+    const { kg, connect } = build({ allowedByOrg: { 'org-A': ['t-a2'] } });
+    const client = await connect({ sub: 'u-a', organizationId: 'org-A', authMethod: 'jwt' });
+    await call(client, 'kg_how_to_obtain', { query: 'customer_id' });
+    expect(kg.lookup).toHaveBeenCalledWith('org-A', 'customer_id', {
+      connectorIds: ['conn-A1'],
+      folders: null,
+      allowedToolNames: new Set(['crm_list_deals']),
+    });
+  });
+
   it('follows a connection grant into another workspace, with that workspace\'s context', async () => {
     const { executor, kg, connect } = build({
       grant: { mode: 'organization', organizationId: 'org-A' },
@@ -266,7 +352,12 @@ describe('shared /mcp in fixed mode', () => {
 
     const graph = await call(client, 'kg_how_to_obtain', { query: 'customer_id' });
     expect(graph.body).toEqual({ org: 'org-A' });
-    expect(kg.lookup).toHaveBeenCalledWith('org-A', 'customer_id', { connectorIds: ['conn-A1'], folders: null });
+    // No role limits tools there, so the graph is not narrowed by tool name.
+    expect(kg.lookup).toHaveBeenCalledWith('org-A', 'customer_id', {
+      connectorIds: ['conn-A1'],
+      folders: null,
+      allowedToolNames: null,
+    });
 
     const cfg = await call(client, 'anythingmcp_get_configuration_url');
     expect(cfg.body.servers[0].url).toMatch(/\/mcp\/srv-org-A$/);
@@ -337,6 +428,25 @@ describe('shared /mcp in direct mode', () => {
     const listed = res.json.mock.calls[0][0].result.tools.map((t: any) => t.name);
     expect(listed).toEqual(['crm_find_customer']);
     expect((controller as any).serveStateless).not.toHaveBeenCalled();
+  });
+
+  it('keeps listing image, video and audio generation tools (self-hosted default)', async () => {
+    process.env.MCP_SHARED_ENDPOINT_TOOLS = 'direct';
+    const { controller } = build({ tools: GENERATION });
+    const res: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    const prev = process.env.MCP_STREAMABLE_JSON_RESPONSE;
+    process.env.MCP_STREAMABLE_JSON_RESPONSE = 'true';
+    try {
+      await controller.handleGlobalPost(
+        { user: { sub: 'u-b', organizationId: 'org-B' }, body: { method: 'tools/list', id: 1 } } as any,
+        res,
+      );
+    } finally {
+      if (prev === undefined) delete process.env.MCP_STREAMABLE_JSON_RESPONSE;
+      else process.env.MCP_STREAMABLE_JSON_RESPONSE = prev;
+    }
+    const listed = res.json.mock.calls[0][0].result.tools.map((t: any) => t.name).sort();
+    expect(listed).toEqual(['crm_find_customer', 'gemini_generate_image', 'my_text_to_video']);
   });
 
   it('lists only its server\'s tools to a key created for a server, and refuses the others', async () => {

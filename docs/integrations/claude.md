@@ -18,17 +18,21 @@ Copy it from the server's page (**MCP Servers → your server → MCP endpoint**
 
 There is also a shared endpoint, `https://<your-host>/mcp`. When a client connects to it, the sign-in asks which of your servers (or which workspace) the connection may reach; with a single server, it is picked for you. The Claude Directory listing below uses this shared endpoint.
 
+On AnythingMCP Cloud the shared endpoint follows the Claude Directory policy, so it does not serve everything a workspace has: tools that generate images, video or audio with an AI model (text to speech included), cryptocurrency connectors, and the write tools of payment and banking connectors are left out. This also holds for a connector you built yourself for an image, video or audio generation service. All of them stay available on the server's own URL above. A self-hosted instance serves the same tools on both URLs by default.
+
 ---
 
 ## Option 1: the Claude Directory (AnythingMCP Cloud)
 
 AnythingMCP is listed in Claude's connector directory: [claude.ai/directory/anythingmcp](https://claude.ai/directory/anythingmcp). This is the fastest path if you use AnythingMCP Cloud.
 
-1. Open [the AnythingMCP listing](https://claude.ai/directory/anythingmcp), or in Claude open **Customize → Connectors**, browse the connectors and search for AnythingMCP.
+1. Open [the AnythingMCP listing](https://claude.ai/directory/anythingmcp), or in Claude open **Plugins** and search for AnythingMCP.
 2. Click **Connect**.
 3. Sign in to AnythingMCP Cloud and approve access. If you have several MCP servers, choose the ones Claude may reach.
 
-If your workspace has no apps yet, the page after approving says so. You can pick one of a few quick-setup apps there (Telegram, Shopify, WooCommerce, Odoo, Printify, Google Gemini), or skip it: **Continue to Claude** works either way. A picked app is added without credentials, and you finish it in the chat. Back in Claude, you can add any catalog app by asking, for example "Connect my Telegram bot to AnythingMCP." Claude finds the connector and adds it. Passwords and keys are never typed into the chat: Claude gives you a link to a page where you enter them.
+AnythingMCP Cloud needs a verified email address. If you sign in with an email and password that are not verified yet, the page asks for the 6-digit code from the verification email before you can approve. You can send a new code from there. You can also continue with Google, Microsoft or GitHub instead, which verifies the address without a code.
+
+If your workspace has no apps yet, the page after approving says so. You can pick one of a few quick-setup apps there (Etsy, Telegram, WooCommerce, Odoo, Printify), or skip it: **Continue to Claude** works either way. A picked app is added without credentials, and you finish it in the chat. Telegram can be finished right on that page: **Create your Telegram bot** opens Telegram with a name and a username filled in (on a computer, scan the QR code with your phone), you confirm, press **Start** in the new bot's chat, and the page shows the bot as connected. Keep the suggested username: a bot whose username you change cannot be matched, and you then paste its token on the same page, as you can for a bot you already have. Back in Claude, you can add any catalog app by asking, for example "Connect my Telegram bot to AnythingMCP." Claude finds the connector and adds it. Passwords and keys are never typed into the chat: Claude gives you a link to a page where you enter them.
 
 The listing always connects to AnythingMCP Cloud. For a self-hosted instance, use option 2.
 
@@ -38,18 +42,32 @@ The listing always connects to AnythingMCP Cloud. For a self-hosted instance, us
 
 Adds one specific MCP server, on Cloud or on a self-hosted instance.
 
-1. In Claude, open **Customize → Connectors**.
-2. Click **+**, then **Add custom connector**.
-3. Enter a name and paste the endpoint URL, `https://<your-host>/mcp/<server-id>`, then click **Add**.
-4. Click **Connect**, sign in to AnythingMCP and approve access.
+1. In Claude, open **Plugins** ([claude.ai/plugins](https://claude.ai/plugins)).
+2. Click **Add** (top right), then **Add custom connector**.
+3. Enter a name (for example AnythingMCP) and paste the endpoint URL, `https://<your-host>/mcp/<server-id>`, then click **Continue**.
+4. Keep the detected authentication settings and click **Continue**.
+5. Choose **Sign in now**, keep the default OAuth client and click **Add**.
+6. Sign in to AnythingMCP and approve access.
 
-Connectors added on claude.ai also appear in Claude Desktop and the mobile apps. The **Add to Claude** button in the server's Quick Connect panel opens the same dialog.
+Claude replaced **Customize** with a single **Plugins** page that holds skills, connectors and plugins; there is no separate Connectors tab any more (use the **Connectors** filter to list them). Free, Pro, Max and Ultra plans have it; Team plans get it gradually from November 30, 2026 and Enterprise plans in the following weeks. If your account still shows **Customize**, open **Customize → Connectors**, click **+ Add**, then **Add custom connector**; the remaining steps are the same.
+
+Connectors added on claude.ai also appear in Claude Desktop and the mobile apps. The **Add to Claude** button in the server's Quick Connect panel opens the **Add custom connector** dialog directly on individual plans (Free, Pro, Max, Ultra). On Team and Enterprise plans it opens only the Plugins page, because there an owner adds custom connectors (see below).
+
+### Team and Enterprise plans
+
+On Team and Enterprise plans, an owner adds the custom connector once for the whole organization:
+
+1. Open **Organization settings → Connectors**.
+2. Click **Add**, hover **Custom** and select **Web**.
+3. Enter a name and the endpoint URL, then finish the same steps as above.
+
+Members then open **Plugins** (or **Customize → Connectors** where Claude still shows it), find the connector, click **Connect**, sign in to AnythingMCP and approve access.
 
 Claude connects to custom connectors from Anthropic's cloud, so a self-hosted instance must be reachable on a **public HTTPS URL**; `localhost` does not work here. See the [Deployment Guide](../deployment.md).
 
 ### Claude Desktop and `claude_desktop_config.json`
 
-Use **Customize → Connectors** in Claude Desktop as well. The `claude_desktop_config.json` file only launches local (stdio) commands: a remote URL entry in it is skipped as "not a valid MCP server configuration".
+Use **Plugins** → **Add** → **Add custom connector** in Claude Desktop as well. The `claude_desktop_config.json` file only launches local (stdio) commands: a remote URL entry in it is skipped as "not a valid MCP server configuration".
 
 If you must use the config file, bridge the remote server through the [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) package (requires Node.js), then restart Claude Desktop:
 
@@ -126,7 +144,7 @@ Configure `MCP_AUTH_MODE` in your `.env` (self-hosted):
 
 | Mode | Description |
 |------|-------------|
-| `oauth2` | OAuth 2.0 Authorization Code (PKCE) + Client Credentials (the value in `.env.example`) |
+| `oauth2` | OAuth 2.0 Authorization Code (PKCE) (the value in `.env.example`) |
 | `legacy` | Static Bearer Token or API Key |
 | `both` | Accepts either OAuth2 or legacy tokens |
 | `none` | No authentication (development only) |
@@ -162,10 +180,10 @@ Content-Type: application/json
 
 ### OAuth2 Flow
 
-In `oauth2` or `both` mode, clients authenticate via:
-
-1. **Authorization Code + PKCE** for interactive clients (dynamic client registration is supported)
-2. **Client Credentials** for server-to-server integrations
+In `oauth2` or `both` mode, interactive clients authenticate with the
+**Authorization Code + PKCE** flow (dynamic client registration is supported).
+The `client_credentials` grant is refused with `unauthorized_client`: for
+server-to-server integrations, use a per-user MCP API key (see above).
 
 Clients discover the endpoints from:
 

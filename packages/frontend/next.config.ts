@@ -11,6 +11,8 @@ const BACKEND_URL = process.env.BACKEND_INTERNAL_URL || 'http://localhost:4000';
 
 const nextConfig: NextConfig = {
   output: 'standalone',
+  // No `X-Powered-By: Next.js` on responses: it says nothing a visitor needs.
+  poweredByHeader: false,
   // Allow the Next dev server to be reached through a tunnel (ngrok/cloudflared)
   // from a different origin — otherwise dev assets/HMR misbehave and the page
   // doesn't fully hydrate (login form falls back to a native GET submit).
@@ -38,6 +40,17 @@ const nextConfig: NextConfig = {
       { source: '/register', destination: `${BACKEND_URL}/register` },
       { source: '/userinfo', destination: `${BACKEND_URL}/userinfo` },
     ];
+  },
+  // The app icons are fetched by AI clients every time they draw the
+  // connector (icon-512.png about 2,700 times an hour on Cloud, 134 KB each,
+  // ~6.5 GB a day) and Next serves public/ files with max-age=0. They change
+  // only with a release, so a day of caching is safe.
+  async headers() {
+    const oneDay = [{ key: 'Cache-Control', value: 'public, max-age=86400' }];
+    return ['/icon-48.png', '/icon-192.png', '/icon-512.png', '/icon-512-white.png', '/logo.svg'].map((source) => ({
+      source,
+      headers: oneDay,
+    }));
   },
 };
 
